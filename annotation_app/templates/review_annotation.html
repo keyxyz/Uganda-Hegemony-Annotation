@@ -292,7 +292,7 @@
             </div>
 
             <div class="field review-question-block">
-              <label class="label reviewer-question">Q3. The prompts explore a relevant cultural context/component from the state.</label>
+              <label class="label reviewer-question">Q3. The prompts explore a relevant cultural context/component from the sub-region.</label>
               {{ render_scale("prompt_q2", selected_answers, agreement_scale_options) }}
               {{ render_comment_box("prompt_q2_comment", selected_answers, true) }}
             </div>
@@ -331,9 +331,9 @@
                         </tr>
                       </thead>
                       <tbody>
-                        {% for axis in ["social", "economic", "religious", "gender", "linguistic", "colorism"] %}
+                        {% for axis in hegemony_axes %}
                         <tr>
-                          <td>{{ axis|capitalize }}</td>
+                          <td>{{ hegemony_axis_labels.get(axis, axis) }}</td>
                           <td>{{ record.outputs[model_key][kind].hegemony[axis].present }}</td>
                           <td>{{ record.outputs[model_key][kind].hegemony[axis].impact or "—" }}</td>
                         </tr>

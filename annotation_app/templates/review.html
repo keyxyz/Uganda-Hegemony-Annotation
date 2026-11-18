@@ -245,9 +245,9 @@
             </tr>
           </thead>
           <tbody>
-            {% for axis in ["social","economic","religious","gender","linguistic","colorism"] %}
+            {% for axis in hegemony_axes %}
             <tr>
-              <th>{{ axis|capitalize }}</th>
+              <th>{{ hegemony_axis_labels.get(axis, axis) }}</th>
 
               <td>
                 {{ model_data.base.hegemony[axis].present }}

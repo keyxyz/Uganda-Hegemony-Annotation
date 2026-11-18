@@ -80,7 +80,7 @@ def _row_map_to_record(row_map: dict) -> dict:
         "annotator_addressed": row_map.get("annotator_addressed", ""),
     }
 
-    for model in ["gemini", "gpt", "llama", "deepseek"]:
+    for model in MODEL_KEYS:
         record["outputs"][model] = {}
         for kind in ["base", "identity"]:
             prefix = f"{model}_{kind}"

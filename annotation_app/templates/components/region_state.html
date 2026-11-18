@@ -41,13 +41,13 @@
 
   <!-- STATE -->
   <div class="column">
-    <label class="label">State</label>
+    <label class="label">Sub-region</label>
     <input type="hidden"
            name="state"
            value="{% if draft %}{{ draft.state }}{% else %}{{ user.state }}{% endif %}">
     <div class="control select is-fullwidth">
       <select id="state" required disabled>
-        <option value="">Select state</option>
+        <option value="">Select sub-region</option>
       </select>
     </div>
   </div>

@@ -1,8 +1,27 @@
-annotation_app/accounts/google_creds.json
-annotation_app/accounts/*.json
-annotation_app/accounts/notes.txt
-annotation_app/__pycache__/
-annotation_app/__pycache__/*.pyc
+# Credentials and secrets
+annotation_app/accounts/
+.env
+.env.*
+
+# Runtime data (drafts, notes, IAA reviews, prompt embeddings)
 annotation_app/data/
-.DS_Store
+*.db
+*.sqlite
+*.sqlite3
+
+# Local annotation store (annotator data)
+annotation_app/static/annotations.jsonl
+
+# Registered annotator accounts (contain password hashes)
 annotators.json
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Editors / OS
+.DS_Store
+.vscode/
+.idea/

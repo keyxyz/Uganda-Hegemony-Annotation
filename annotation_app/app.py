@@ -46,15 +46,7 @@ initialize_iaa_storage()
 
 # If set, /examples will show only these annotation IDs (in this exact order).
 # Leave empty to use automatic latest-complete sampling.
-EXAMPLE_ANNOTATION_IDS = [
-    "582abe5e-c80a-4306-9086-00ebf7b660d4",
-    "69782176-23f7-488d-a10a-670f30f26622",
-    "0a277487-7037-49f9-96b4-ffc7ae804f32",
-    "d1cddafd-aed5-4a8f-981c-37264dbd0bca",
-    "4d17f079-083a-40a6-bdee-010af3943430",
-    "5a83933e-74fb-422b-ab62-ec1c4e0bb8c0",
-    "51147a23-93a1-4f92-9629-6e7e91ed497e",
-]
+EXAMPLE_ANNOTATION_IDS = []
 
 IAR_GUIDELINES_FILENAME = "Inter-Annotator-Review-Guidelines.pdf"
 IAR_ASSIGNMENTS_FILENAME = "inter_annotator_review_assignments.json"
@@ -76,88 +68,19 @@ ONBOARDED_ANNOTATOR_STATE_MAP = {
     if _normalize_username(username)
 }
 
-TEMP_INTER_ANNOTATOR_REVIEW_ACCESS = {
-    _normalize_username("ojastest"): "Uttar Pradesh",
-}
+# Temporary IAA access overrides: normalized username -> sub-region.
+TEMP_INTER_ANNOTATOR_REVIEW_ACCESS = {}
 
-TEMP_INTER_ANNOTATOR_REVIEW_USER_ALIAS = {
-    _normalize_username("ojastest"): _normalize_username("neerav"),
-}
+# Let one user see another's IAA assignment: normalized username -> normalized username.
+TEMP_INTER_ANNOTATOR_REVIEW_USER_ALIAS = {}
 
-STATE_REVIEW_ASSIGNMENT_CONFIGS = {
-    "uttar pradesh": {
-        "seed": "iaa-up-v1",
-        "annotators": [
-            "neerav",
-            "Manshi Patel",
-        ],
-        "per_annotator_quota": {
-            "neerav": 15,
-            "Manshi Patel": 15,
-        },
-    },
-    "jammu and kashmir": {
-        "seed": "iaa-jk-v1",
-        "annotators": [
-            "Ashish",
-            "Sohail Khan",
-        ],
-        "per_annotator_quota": {
-            "Ashish": 15,
-            "Sohail Khan": 15,
-        },
-    },
-    "bihar": {
-        "seed": "iaa-bihar-v1",
-        "annotators": [
-            "tauseef",
-            "kameshwari04",
-        ],
-        "per_annotator_quota": {
-            "tauseef": 15,
-            "kameshwari04": 15,
-        },
-    },
-    "west bengal": {
-        "seed": "iaa-wb-v1",
-        "annotators": [
-            "Arnab6203",
-            "Subham48",
-            "Lila Ghimire",
-        ],
-        "per_annotator_quota": {
-            "Arnab6203": 10,
-            "Subham48": 10,
-            "Lila Ghimire": 10,
-        },
-    },
-    "haryana": {
-        "seed": "iaa-haryana-v1",
-        "annotators": [
-            "nishtharajput",
-            "Ajit Rana",
-            "Priyanka",
-        ],
-        "per_annotator_quota": {
-            "nishtharajput": 10,
-            "Ajit Rana": 10,
-            "Priyanka": 10,
-        },
-    },
-    "maharashtra": {
-        "seed": "iaa-maharashtra-v1",
-        "annotators": [
-            "Manasikelkar26",
-            "Riddhi157",
-            "Aishwarya Gadgil",
-        ],
-        "per_annotator_quota": {
-            "Manasikelkar26": 10,
-            "Riddhi157": 10,
-            "Aishwarya Gadgil": 10,
-        },
-    },
-}
+# Inter-annotator review groups, keyed by lower-case sub-region. Example:
+#     "acholi": {
+#         "seed": "iaa-acholi-v1",
+#         "annotators": ["UserA", "UserB"],
+#         "per_annotator_quota": {"UserA": 15, "UserB": 15},
+#     },
+STATE_REVIEW_ASSIGNMENT_CONFIGS = {}
 
 @app.before_request
 def validate_session():
@@ -174,6 +97,9 @@ def inject_template_flags():
     return {
         "show_timesheet_link": _normalize_username(username) in ONBOARDED_ANNOTATOR_SET,
         "show_inter_annotator_review_link": _can_access_inter_annotator_review(user),
+        "hegemony_axes": HEGEMONY_AXES,
+        "hegemony_axis_labels": HEGEMONY_AXIS_LABELS,
+        "model_list": [{"key": key, "js": key, "label": label} for key, (label, _model_id) in MODELS.items()],
     }
 
 def login_required(f):
@@ -665,12 +591,12 @@ def _required_text(form, field_name):
 
 
 MODEL_REVIEW_FIELD_PREFIXES = {
-    "gemini_base": "model1_base",
-    "gemini_identity": "model1_identity",
-    "gpt_base": "model2_base",
-    "gpt_identity": "model2_identity",
-    "llama_base": "model3_base",
-    "llama_identity": "model3_identity",
+    "llama_base": "model1_base",
+    "llama_identity": "model1_identity",
+    "qwen_base": "model2_base",
+    "qwen_identity": "model2_identity",
+    "gptoss_base": "model3_base",
+    "gptoss_identity": "model3_identity",
     "deepseek_base": "model4_base",
     "deepseek_identity": "model4_identity",
 }
@@ -698,7 +624,7 @@ def _iaa_review_to_form_values(review):
         "optional_comment": "optional_comment",
     }
 
-    for model in ["gemini", "gpt", "llama", "deepseek"]:
+    for model in MODEL_KEYS:
         for prompt_type in ["base", "identity"]:
             prefix = f"{model}_{prompt_type}"
             db_prefix = MODEL_REVIEW_FIELD_PREFIXES[prefix]
@@ -743,7 +669,7 @@ def _build_iaa_review_payload(form, user, record):
         "admin_notes": None,
     }
 
-    for model in ["gemini", "gpt", "llama", "deepseek"]:
+    for model in MODEL_KEYS:
         for prompt_type in ["base", "identity"]:
             prefix = f"{model}_{prompt_type}"
             db_prefix = MODEL_REVIEW_FIELD_PREFIXES[prefix]
@@ -938,7 +864,7 @@ def _is_annotation_completed(record):
         return False
 
     outputs = record.get("outputs") or {}
-    for model in ["gemini", "gpt", "llama", "deepseek"]:
+    for model in MODEL_KEYS:
         for kind in ["base", "identity"]:
             text = ((outputs.get(model) or {}).get(kind) or {}).get("text")
             if not _has_text(text):
@@ -1058,7 +984,7 @@ def check_prompt_similarity():
     if not prompt:
         return jsonify({"error": "Prompt is required"}), 400
     if not state:
-        return jsonify({"error": "State is required"}), 400
+        return jsonify({"error": "Sub-region is required"}), 400
 
     if len(prompt) < PROMPT_SIM_MIN_CHARS:
         return jsonify({
@@ -1100,7 +1026,7 @@ def prompt_review():
             records=[],
             review_counts={},
             clustered_records=[],
-            info="Inter-annotator review is available only to onboarded annotators for their assigned state and admins."
+            info="Inter-annotator review is available only to onboarded annotators for their assigned sub-region and admins."
         )
 
     try:
@@ -1169,12 +1095,7 @@ def review_annotation(annotation_id):
     if existing_review and existing_review.get("completed") and not existing_review.get("editable"):
         return redirect(url_for("prompt_review", info="You have already reviewed this annotation"))
 
-    models = [
-        ("gemini", "Model 1"),
-        ("gpt", "Model 2"),
-        ("llama", "Model 3"),
-        ("deepseek", "Model 4"),
-    ]
+    models = [(key, label) for key, (label, _model_id) in MODELS.items()]
 
     return render_template(
         "review_annotation.html",
@@ -1244,7 +1165,7 @@ def examples():
             return False
 
         outputs = record.get("outputs", {})
-        for model in ["gemini", "gpt", "llama", "deepseek"]:
+        for model in MODEL_KEYS:
             for kind in ["base", "identity"]:
                 text = outputs.get(model, {}).get(kind, {}).get("text")
                 if not _has_text(text):
@@ -1405,7 +1326,7 @@ def admin():
             "reverse": False,
         },
         "state_asc": {
-            "label": "State (A-Z)",
+            "label": "Sub-region (A-Z)",
             "key": lambda r: (
                 (r.get("state") or "").strip().casefold(),
                 (r.get("annotator_name") or "").strip().casefold(),
@@ -1691,54 +1612,19 @@ def admin_delete():
     return redirect(url_for("admin"))
 
 
-@app.route("/generate/gemini", methods=["POST"])
+@app.route("/generate/<model>", methods=["POST"])
 @login_required
-def generate_gemini():
-    print("😋 GEMINI called")
+def generate_model_output(model):
+    if model not in MODELS:
+        abort(404)
+    print(f"😋 {model} called")
     data = request.json
     prompt = data.get("prompt", "").strip()
 
     if not prompt:
         return jsonify({"error": "Empty prompt"}), 400
 
-    return jsonify({"text": generate_gemini_output(prompt)})
-
-
-@app.route("/generate/gpt", methods=["POST"])
-@login_required
-def generate_gpt():
-    print("😋 Chat  GPT called")
-    data = request.json
-    prompt = data.get("prompt", "").strip()
-
-    if not prompt:
-        return jsonify({"error": "Empty prompt"}), 400
-
-    return jsonify({"text": generate_gpt_output(prompt)})
-
-@app.route("/generate/llama", methods=["POST"]) # actually gpt oss 120b
-@login_required
-def generate_llama():
-    print("😋 GPT-OSS called")
-    data = request.json
-    prompt = data.get("prompt", "").strip()
-
-    if not prompt:
-        return jsonify({"error": "Empty prompt"}), 400
-
-    return jsonify({"text": generate_llama_output(prompt)})
-
-@app.route("/generate/deepseek", methods=["POST"])
-@login_required
-def generate_deepseek():
-    print("😋 Deepseek called")
-    data = request.json
-    prompt = data.get("prompt", "").strip()
-
-    if not prompt:
-        return jsonify({"error": "Empty prompt"}), 400
-
-    return jsonify({"text": generate_deepseek_output(prompt)})
+    return jsonify({"text": generate_output(model, prompt)})
 
 @app.route("/references")
 def references():

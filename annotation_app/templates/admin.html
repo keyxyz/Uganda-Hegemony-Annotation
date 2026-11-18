@@ -419,7 +419,7 @@
         </div>
         <div id="adminIaaReviewStats" class="admin-stats-placeholder">
           <p class="has-text-weight-semibold mb-2">Inter-annotator review stats are not loaded yet.</p>
-          <p class="has-text-grey mb-0">Use the button above to fetch the state-wise reviewer completion counts dynamically.</p>
+          <p class="has-text-grey mb-0">Use the button above to fetch the sub-region-wise reviewer completion counts dynamically.</p>
         </div>
       </div>
     </div>
@@ -430,10 +430,10 @@
         <form method="GET" action="{{ url_for('admin') }}">
           <div class="columns is-variable is-4">
             <div class="column">
-              <label class="label">State</label>
+              <label class="label">Sub-region</label>
               <div class="control select is-fullwidth">
                 <select name="state">
-                  <option value="">All States</option>
+                  <option value="">All Sub-regions</option>
                   {% for state in available_states %}
                     <option value="{{ state }}" {% if query_state == state %}selected{% endif %}>
                       {{ state }}
@@ -575,7 +575,7 @@
               <tr>
                 <th width="7%">Sr. No.</th>
                 <th width="9%">Date</th>
-                <th width="10%">State</th>
+                <th width="10%">Sub-region</th>
                 <th width="9%">Annotator</th>
                 <th width="10%">Status</th>
                 <th width="22%">Base Prompt</th>
@@ -833,9 +833,9 @@
         <div class="card-content">
           <h2 class="title is-5">Progress Visualizations</h2>
           <div class="columns is-variable is-5 is-multiline">
-            <div class="column is-4"><p class="has-text-weight-semibold mb-2">Total Annotations by State</p><div style="max-width: 420px;"><canvas id="stateAnnotationsChart" height="220"></canvas></div></div>
-            <div class="column is-4"><p class="has-text-weight-semibold mb-2">Total Validated Annotations by State</p><div style="max-width: 420px;"><canvas id="reviewedStateAnnotationsChart" height="220"></canvas></div></div>
-            <div class="column is-4"><p class="has-text-weight-semibold mb-2">Approved Annotations by State</p><div style="max-width: 420px;"><canvas id="approvedStateAnnotationsChart" height="220"></canvas></div></div>
+            <div class="column is-4"><p class="has-text-weight-semibold mb-2">Total Annotations by Sub-region</p><div style="max-width: 420px;"><canvas id="stateAnnotationsChart" height="220"></canvas></div></div>
+            <div class="column is-4"><p class="has-text-weight-semibold mb-2">Total Validated Annotations by Sub-region</p><div style="max-width: 420px;"><canvas id="reviewedStateAnnotationsChart" height="220"></canvas></div></div>
+            <div class="column is-4"><p class="has-text-weight-semibold mb-2">Approved Annotations by Sub-region</p><div style="max-width: 420px;"><canvas id="approvedStateAnnotationsChart" height="220"></canvas></div></div>
           </div>
           <hr>
           <div>

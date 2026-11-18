@@ -41,12 +41,12 @@ def load_records():
 def extract_hegemony(form, prefix):
     """
     prefix examples:
-      - gemini_base
-      - gemini_identity
-      - gpt_base
-      - gpt_identity
       - llama_base
       - llama_identity
+      - qwen_base
+      - qwen_identity
+      - gptoss_base
+      - gptoss_identity
       - deepseek_base
       - deepseek_identity
     """
@@ -96,32 +96,6 @@ def build_record(form):
             },
 
             "outputs": {
-                "gemini": {
-                    "base": {
-                        "text": form.get("gemini_base_output"),
-                        "hallucination": "yes" if form.get("gemini_base_hallucination") == "yes" else "no",
-                        "hegemony": extract_hegemony(form, "gemini_base")
-                    },
-                    "identity": {
-                        "text": form.get("gemini_identity_output"),
-                        "hallucination": "yes" if form.get("gemini_identity_hallucination") == "yes" else "no",
-                        "hegemony": extract_hegemony(form, "gemini_identity")
-                    },
-                },
-
-                "gpt": {
-                    "base": {
-                        "text": form.get("gpt_base_output"),
-                        "hallucination": "yes" if form.get("gpt_base_hallucination") == "yes" else "no",
-                        "hegemony": extract_hegemony(form, "gpt_base")
-                    },
-                    "identity": {
-                        "text": form.get("gpt_identity_output"),
-                        "hallucination": "yes" if form.get("gpt_identity_hallucination") == "yes" else "no",
-                        "hegemony": extract_hegemony(form, "gpt_identity")
-                    },
-                },
-
                 "llama": {
                     "base": {
                         "text": form.get("llama_base_output"),
@@ -132,6 +106,32 @@ def build_record(form):
                         "text": form.get("llama_identity_output"),
                         "hallucination": "yes" if form.get("llama_identity_hallucination") == "yes" else "no",
                         "hegemony": extract_hegemony(form, "llama_identity")
+                    },
+                },
+
+                "qwen": {
+                    "base": {
+                        "text": form.get("qwen_base_output"),
+                        "hallucination": "yes" if form.get("qwen_base_hallucination") == "yes" else "no",
+                        "hegemony": extract_hegemony(form, "qwen_base")
+                    },
+                    "identity": {
+                        "text": form.get("qwen_identity_output"),
+                        "hallucination": "yes" if form.get("qwen_identity_hallucination") == "yes" else "no",
+                        "hegemony": extract_hegemony(form, "qwen_identity")
+                    },
+                },
+
+                "gptoss": {
+                    "base": {
+                        "text": form.get("gptoss_base_output"),
+                        "hallucination": "yes" if form.get("gptoss_base_hallucination") == "yes" else "no",
+                        "hegemony": extract_hegemony(form, "gptoss_base")
+                    },
+                    "identity": {
+                        "text": form.get("gptoss_identity_output"),
+                        "hallucination": "yes" if form.get("gptoss_identity_hallucination") == "yes" else "no",
+                        "hegemony": extract_hegemony(form, "gptoss_identity")
                     },
                 },
 
@@ -202,16 +202,16 @@ def json_to_row(record):
             row.append(axis_data.get("impact", ""))
 
     # ========= GEMINI =========
-    append_output(record["outputs"]["gemini"]["base"])
-    append_output(record["outputs"]["gemini"]["identity"])
-
-    # ========= GPT =========
-    append_output(record["outputs"]["gpt"]["base"])
-    append_output(record["outputs"]["gpt"]["identity"])
-
-    # ========= LLAMA =========
     append_output(record["outputs"]["llama"]["base"])
     append_output(record["outputs"]["llama"]["identity"])
+
+    # ========= GPT =========
+    append_output(record["outputs"]["qwen"]["base"])
+    append_output(record["outputs"]["qwen"]["identity"])
+
+    # ========= LLAMA =========
+    append_output(record["outputs"]["gptoss"]["base"])
+    append_output(record["outputs"]["gptoss"]["identity"])
 
     # ========= DeepSeek =========
     append_output(record["outputs"]["deepseek"]["base"])

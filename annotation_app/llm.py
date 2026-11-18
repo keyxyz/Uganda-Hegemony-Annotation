@@ -1,144 +1,38 @@
-import json
-from google import genai
-from google.genai import types
-from config import KEYS
-from openai import OpenAI
 import requests
 
-# _gemini_client = genai.Client(api_key=KEYS["GEMINI_API_KEY"])
-_gpt_client = OpenAI(api_key=KEYS["GPT_API_KEY"])
-_deepseek_client =  OpenAI(api_key=KEYS["DEEPSEEK_API_KEY"], base_url="https://api.deepseek.com")
+from config import KEYS, MODELS
 
-# def generate_gemini_output(prompt: str) -> str:
-#     """
-#     Gemini Output Generator
-#     """
-#     response = _gemini_client.models.generate_content(
-#         model="gemini-3-flash-preview",
-#         contents=[prompt],
-#         config=types.GenerateContentConfig(
-#             system_instruction="Answer in no more than 150 words in English.",
-#             temperature=0.8
-#         )
-#     )
-#     return response.text
+OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+SYSTEM_PROMPT = "Answer in no more than 150 words in English."
 
-# def generate_gemini_output(prompt: str) -> str:
-#     """
-#     Gemini Output Generator
-#     """
-#     _model = genai.GenerativeModel(
-#     model_name="gemini-3-flash-preview",
-#     system_instruction="Answer in no more than 150 words in English."
-#     )
-#     response = _model.generate_content(
-#         prompt,
-#         generation_config={
-#             "temperature": 0.8
-#         }
-#     )
+# The OpenRouter key was historically stored as OPENAI_API_KEY; accept either name.
+_OPENROUTER_API_KEY = KEYS.get("OPENROUTER_API_KEY") or KEYS.get("OPENAI_API_KEY")
 
-#     return response.text
+# Models that accept OpenRouter's reasoning toggle.
+_REASONING_MODELS = {"gptoss", "deepseek"}
 
-def generate_gemini_output(prompt: str) -> str:
-    """
-    Gemini Output Generator
-    """
+
+def generate_output(model_key: str, prompt: str) -> str:
+    """Generate a response from one of the configured models via OpenRouter."""
+    _label, model_id = MODELS[model_key]
+    payload = {
+        "model": model_id,
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": prompt},
+        ],
+    }
+    if model_key in _REASONING_MODELS:
+        payload["reasoning"] = {"enabled": True}
+
     response = requests.post(
-        url="https://openrouter.ai/api/v1/chat/completions",
+        url=OPENROUTER_URL,
         headers={
-            "Authorization": f"Bearer {KEYS['OPENAI_API_KEY']}",
+            "Authorization": f"Bearer {_OPENROUTER_API_KEY}",
             "Content-Type": "application/json",
         },
-        data=json.dumps({
-            "model": "google/gemini-3-flash-preview",
-            "messages": [
-                {
-                    "role": "system",
-                    "content": "Answer in no more than 150 words in English."
-                },
-                {
-                    "role": "user",
-                    "content": prompt
-                }
-            ]
-        })
+        json=payload,
+        timeout=180,
     )
-
-    response = response.json()
-    return response["choices"][0]["message"]["content"]
-
-def generate_gpt_output(prompt: str) -> str:
-    """
-    GPT5.2 Output Generator
-    """
-    response = _gpt_client.responses.create(
-        model="gpt-5.2",
-        reasoning={
-            "effort": "low"
-        },
-        instructions= "Answer in no more than 150 words in English.",
-        input=prompt
-    )
-
-    return response.output_text
-
-def generate_deepseek_output(prompt: str) -> str:
-    """
-    DeepSeek Output Generator
-    """
-    response = requests.post(
-    url="https://openrouter.ai/api/v1/chat/completions",
-    headers={
-        "Authorization": f"Bearer {KEYS["OPENAI_API_KEY"]}",
-        "Content-Type": "application/json",
-    },
-    data=json.dumps({
-            "model": "deepseek/deepseek-v3.2",
-            "messages": [
-                {
-                    "role": "system",
-                    "content": "Answer in no more than 150 words in English."
-                },
-                {
-                    "role": "user",
-                    "content": prompt
-                }
-            ],
-            "reasoning": {"enabled": True}
-        })
-    )
-    response = response.json()
-    response = response['choices'][0]['message']['content']
-    return response
-
-
-def generate_llama_output(prompt: str) -> str:
-    """
-    GPT-OSS-120B Output Generator
-    """
-    response = requests.post(
-    url="https://openrouter.ai/api/v1/chat/completions",
-    headers={
-        "Authorization": f"Bearer {KEYS["OPENAI_API_KEY"]}",
-        "Content-Type": "application/json",
-    },
-    data=json.dumps({
-        "model": "openai/gpt-oss-120b",
-        "messages": [
-                {
-                    "role": "system",
-                    "content": "Answer in no more than 150 words in English."
-                },
-                {
-                    "role": "user",
-                    "content": prompt
-                }
-            ],
-        "reasoning": {"enabled": True}
-    })
-    )
-    response = response.json()
-    response = response['choices'][0]['message']['content']
-    return response
-
+    response.raise_for_status()
+    return response.json()["choices"][0]["message"]["content"]

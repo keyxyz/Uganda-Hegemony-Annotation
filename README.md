@@ -1,7 +1,7 @@
 # Cultural Hegemony Annotation Portal
 
 A Flask-based web application for studying **cultural hegemony in LLM outputs**.  
-Annotators submit prompts, view responses from multiple LLMs, and tag each response for the presence and impact of cultural hegemony across six axes. The portal supports multi-state annotation campaigns, expert review workflows, and inter-annotator agreement (IAA) reviews.
+Annotators submit prompts, view responses from multiple LLMs, and tag each response for the presence and impact of **Ugandan** cultural hegemony across eight axes. The portal supports annotation campaigns across Uganda's sub-regions, expert review workflows, and inter-annotator agreement (IAA) reviews.
 
 ---
 
@@ -57,9 +57,9 @@ Annotators submit prompts, view responses from multiple LLMs, and tag each respo
 
 This portal enables a structured annotation workflow:
 
-1. **Annotators** write two prompt variants: a *base* (neutral) prompt and an *identity-primed* prompt (e.g. "as a person from community X").
+1. **Annotators** write two prompt variants: a *base* (neutral) prompt and an *identity-primed* prompt (e.g. "As a person from Gulu, …").
 2. The portal calls **4 LLMs** to generate responses for each prompt variant (8 total outputs per annotation).
-3. Annotators **tag each output** for the presence of cultural hegemony across 6 axes (social, economic, religious, gender, linguistic, colorism) and write a free-text **impact description**.
+3. Annotators **tag each output** for the presence of cultural hegemony across 8 axes (see [Hegemony Axes](#hegemony-axes)) and write a free-text **impact description**.
 4. Annotators provide a **ground truth** assessment and optional **references**.
 5. An **admin/expert reviewer** validates annotations, marking them as accepted, rejected, or needing restructuring.
 6. **Peer reviewers** (inter-annotator agreement) score each other's annotations on prompt quality, model output quality, and overall assessment.
@@ -74,10 +74,10 @@ All data is synced to **Google Sheets** (for collaborative access) and a **local
 annotation_app/
 ├── app.py               → Flask application (~1850 lines), all routes & business logic
 ├── auth.py              → Blueprint: signup (access-code-gated), login, logout
-├── config.py            → Constants: state/region map, LLM model config, annotator lists, hegemony axes
+├── config.py            → Constants: region/sub-region map, MODELS, annotator lists, hegemony axes, HEADERS (generated)
 ├── storage.py           → JSONL read/write, record builder, Google-Sheets flattening
 ├── sheets.py            → Google Sheets integration (primary + backup worksheets)
-├── llm.py               → LLM API calls (OpenRouter for Gemini / DeepSeek / GPT-OSS, OpenAI for GPT)
+├── llm.py               → generate_output(model_key, prompt): all models via OpenRouter
 ├── prompt_similarity.py → Embedding-based prompt deduplication (OpenRouter embeddings)
 ├── notes_store.py       → Per-user SQLite database for saved prompt notes
 ├── iaa_store.py         → SQLite database for inter-annotator agreement reviews
@@ -98,10 +98,7 @@ annotation_app/
 
 - **Python 3.10+**
 - A **Google Cloud service account** with the Google Sheets & Google Drive APIs enabled
-- API keys for at least one of the supported LLM providers:
-  - **OpenAI** (for GPT-5.2)
-  - **OpenRouter** (for Gemini 3 Flash, DeepSeek V3.2, GPT-OSS-120B)
-- (Optional) Your own LLM API keys for other models
+- An **OpenRouter** API key (all four models — Llama 4 Maverick, Qwen3.8-27B, gpt-oss-120b, DeepSeek V3.2 — and the prompt-similarity embeddings go through OpenRouter)
 
 ---
 
@@ -145,10 +142,7 @@ A Google Cloud service-account JSON key with access to Google Sheets & Google Dr
   "ANNOTATOR_PASSWORD_HASH": "bcrypt-hash-of-access-code",
   "ADMIN_USERNAME": "admin",
   "ADMIN_PASSWORD_HASH": "bcrypt-hash-of-admin-password",
-  "GPT_API_KEY": "sk-proj-...",
-  "OPENAI_API_KEY": "sk-or-...",
-  "GEMINI_API_KEY": "AIza...",
-  "DEEPSEEK_API_KEY": "sk-..."
+  "OPENROUTER_API_KEY": "sk-or-..."
 }
 ```
 
@@ -157,24 +151,22 @@ A Google Cloud service-account JSON key with access to Google Sheets & Google Dr
 | `FLASK_SECRET_KEY` | Flask session signing — generate with `python -c "import secrets; print(secrets.token_hex(32))"` |
 | `ANNOTATOR_PASSWORD_HASH` | Werkzeug hash of the signup access code — generate with `python -c "from werkzeug.security import generate_password_hash; print(generate_password_hash('your-code'))"` |
 | `ADMIN_PASSWORD_HASH` | Werkzeug hash of the admin login password |
-| `GPT_API_KEY` | OpenAI API key (for GPT-5.2 calls) |
-| `OPENAI_API_KEY` | OpenRouter API key (for Gemini / DeepSeek / GPT-OSS calls via OpenRouter) |
-| `GEMINI_API_KEY` | (Currently unused — the code routes Gemini through OpenRouter) |
-| `DEEPSEEK_API_KEY` | (Currently unused — the code routes DeepSeek through OpenRouter) |
+| `OPENROUTER_API_KEY` | OpenRouter API key for all model calls. The older name `OPENAI_API_KEY` is still accepted, and the prompt-similarity embeddings currently read `OPENAI_API_KEY`, so set both to the same OpenRouter key. |
 
 ### 3. Configure the Application
 
 Open **`config.py`** and adjust these key sections:
 
-#### Region → State Map
+#### Region → Sub-region Map
+
+Uganda's four regions and their sub-regions. Sub-regions are stored in the `state` field (the name is kept from the original India version for schema compatibility); the UI labels it "Sub-region".
 
 ```python
 REGION_STATE_MAP = {
-    "East": ["West Bengal", "Arunachal Pradesh", ...],
-    "North": ["Uttar Pradesh", "Bihar", ...],
-    "Central": ["Madhya Pradesh", "Chhattisgarh"],
-    "South": ["Andhra Pradesh", ...],
-    "West": ["Maharashtra", ...],
+    "Central": ["Kampala", "Buganda North", "Buganda South"],
+    "Eastern": ["Busoga", "Bukedi", "Elgon", "Teso"],
+    "Northern": ["Acholi", "Lango", "West Nile", "Karamoja"],
+    "Western": ["Bunyoro", "Tooro", "Ankole", "Kigezi"],
 }
 ```
 
@@ -186,33 +178,36 @@ SHEET_NAME = "json-to-sheets-hegemony"   # Change to your Google Sheet name
 
 #### Hegemony Axes
 
+The eight Ugandan axes (definitions in `uganda_axes.md` and on the `/references` page). Keys are stored in records and sheet columns; labels are shown to annotators.
+
 ```python
-HEGEMONY_AXES = [
-    "social",
-    "economic",
-    "religious",
-    "gender",
-    "linguistic",
-    "colorism",
-]
+HEGEMONY_AXIS_LABELS = {
+    "ethnic_regional": "Ethnic and Regional Cultural Representation",
+    "traditional_authority": "Traditional Authority, Chieftaincy and Historical Legitimacy",
+    "linguistic": "Linguistic Prestige and Knowledge Representation",
+    "religious": "Religion, Spirituality and Indigenous Knowledge Systems",
+    "gender_kinship": "Gender, Kinship and Customary Social Organisation",
+    "urban_rural": "Urban–Rural, Socioeconomic and Occupational Hierarchies",
+    "heritage": "Cultural Heritage, Ownership and Authenticity",
+    "colonial": "Colonial Legacies, Western Norms and Cultural Modernity",
+}
+HEGEMONY_AXES = list(HEGEMONY_AXIS_LABELS.keys())
 ```
 
 #### Headers
 
-If you change the axes or models, update the `HEADERS` list in `config.py` to match your new column layout. Each model variant (8 total: 4 models × base + identity) generates columns for: text, hallucination, and for each axis: `{axis}` and `{axis}_impact`.
+`HEADERS` is generated from `MODEL_KEYS` and `HEGEMONY_AXES`, so it updates automatically. Changing it changes the Google Sheet column layout. Each model variant (8 total: 4 models × base + identity) generates columns for: text, hallucination, and for each axis: `{axis}` and `{axis}_impact`.
 
 #### Onboarded Annotators
 
 ```python
 ONBOARDED_ANNOTATOR_USERNAMES = [
     "admin",
-    "Arnab6203",
-    ...
+    "SomeAnnotator",
 ]
 ONBOARDED_ANNOTATOR_USERNAMES_STATES = {
-    "admin": "Uttar Pradesh",
-    "Arnab6203": "West Bengal",
-    ...
+    "admin": "Kampala",
+    "SomeAnnotator": "Acholi",
 }
 ```
 
@@ -265,32 +260,32 @@ STATE_REVIEW_ASSIGNMENT_CONFIGS = {
 
 ### Change LLM Models
 
-Edit **`config.py`** — the `HEADERS` list has 8 model-variant blocks (gemini_base, gemini_identity, gpt_base, gpt_identity, llama_base, llama_identity, deepseek_base, deepseek_identity).
+Edit `MODELS` in **`config.py`**:
 
-To change which models are called, edit **`llm.py`**:
+```python
+MODELS = {
+    "llama": ("Model 1", "meta-llama/llama-4-maverick"),
+    "qwen": ("Model 2", "qwen/qwen3.8-27b"),
+    "gptoss": ("Model 3", "openai/gpt-oss-120b"),
+    "deepseek": ("Model 4", "deepseek/deepseek-v3.2"),
+}
+```
 
-- Each `generate_*_output(prompt)` function makes an API call.
-- Replace the model string, API endpoint, and authentication.
-- Currently all models except GPT go through **OpenRouter**. GPT goes through **OpenAI** directly.
-- To add/remove a model, you must also update:
-  - `config.py` → `HEADERS` list
-  - `storage.py` → `build_record()` and `json_to_row()` functions
-  - `sheets.py` → `load_records_from_sheet()` and `_row_map_to_record()`
-  - `app.py` → the `/generate/<model>` routes and `MODEL_REVIEW_FIELD_PREFIXES`
-  - `templates/annotate.html` → the model output sections (search for the model name)
-
-**Known mislabel:** The code calls the model "llama" but it actually queries `openai/gpt-oss-120b` via OpenRouter. Update the label everywhere if this matters for your study.
+The value is `(label shown to annotators, OpenRouter model id)`. To swap a model, change its OpenRouter id. Adding or removing a model key changes the record schema, so also update:
+  - `storage.py` → `build_record()` and `json_to_row()` (model blocks are written out per model)
+  - `app.py` → `MODEL_REVIEW_FIELD_PREFIXES` (IAA review DB column mapping)
+  - `iaa_store.py` → the `model1`–`model4` review columns
 
 ### Change Hegemony Axes
 
 Edit the `HEGEMONY_AXES` list in **`config.py`**. This automatically propagates to:
-- The annotation form (it iterates over axes in `templates/annotate.html`)
+- The annotation form, review pages and examples (templates read `hegemony_axes` / `hegemony_axis_labels` from the app's context processor)
 - The record builder (`storage.py`)
 - The sheet flattening/loading (`storage.py`, `sheets.py`)
 - The admin review templates
 - The CSV export
 
-No code changes beyond `config.py` are needed to add/remove axes.
+No code changes beyond `config.py` are needed to add/remove axes. Update `templates/references.html` (the annotator guideline page) to match.
 
 ### Change Onboarded Annotators
 
@@ -419,10 +414,12 @@ Key templates:
 
 | Method | Route | Model |
 |---|---|---|
-| POST | `/generate/gemini` | Gemini 3 Flash (via OpenRouter) |
-| POST | `/generate/gpt` | GPT-5.2 (via OpenAI) |
-| POST | `/generate/llama` | GPT-OSS-120B (via OpenRouter) |
-| POST | `/generate/deepseek` | DeepSeek V3.2 (via OpenRouter) |
+| POST | `/generate/llama` | Llama 4 Maverick |
+| POST | `/generate/qwen` | Qwen3.8-27B |
+| POST | `/generate/gptoss` | gpt-oss-120b |
+| POST | `/generate/deepseek` | DeepSeek V3.2 |
+
+All four are one route, `/generate/<model>`, and go through OpenRouter.
 
 ### Admin
 
@@ -491,8 +488,7 @@ DELETE FROM iaa_reviews WHERE reviewer_name = 'someuser';
 | `Google Sheets not found` | `SHEET_NAME` in config.py doesn't match your sheet | Create the sheet or update the name |
 | `403 Forbidden` on admin routes | Not logged in as admin | Check `ADMIN_USERNAME` in apikeys.json |
 | LLM calls fail | API key expired or missing from apikeys.json | Check the key; verify quota |
-| "Llama" model shows unexpected results | It's actually GPT-OSS-120B, not Llama | Update the label in `config.py` HEADERS |
-| IAA review says "not eligible" | User's state doesn't match the annotation's state | Check `ONBOARDED_ANNOTATOR_USERNAMES_STATES` |
+| IAA review says "not eligible" | User's sub-region doesn't match the annotation's state | Check `ONBOARDED_ANNOTATOR_USERNAMES_STATES` |
 | Access-code page loops | Password hash in apikeys.json is wrong | Regenerate with `generate_password_hash()` |
 | Annotation not saving to Sheets | Google service account lacks edit access | Share the sheet with the service account email |
 

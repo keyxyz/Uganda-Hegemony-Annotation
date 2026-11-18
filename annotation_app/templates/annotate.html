@@ -165,7 +165,7 @@
       <div class="card-content">
         <h1 class="title">Annotation Task</h1>
         <p class="subtitle">
-          This task evaluates cultural hegemony in LLM-generated responses across Indian States.
+          This task evaluates cultural hegemony in LLM-generated responses across Uganda's regions and sub-regions.
         </p>
       </div>
     </div>
@@ -178,7 +178,7 @@
           <input type="hidden" name="isAccept" value="{{ draft.isAccept if draft else '' }}">
           {% set sticky_review_status = (draft.isAccept if draft else "") | default("", true) | trim | lower %}
 
-          <!-- REGION / STATE -->
+          <!-- REGION / SUB-REGION -->
           <div class="card mb-5">
             <div class="card-content">
               {% include "components/region_state.html" %}
@@ -242,12 +242,7 @@
             </div>
           </div>
 
-          {% set models = [
-            {"key": "gemini", "js": "gemini",  "label": "Model 1"},
-            {"key": "gpt",    "js": "gpt", "label": "Model 2"},
-            {"key": "llama",  "js": "llama",   "label": "Model 3"},
-            {"key": "deepseek",  "js": "deepseek",   "label": "Model 4"}
-          ] %}
+          {% set models = model_list %}
 
           <!-- MODELS LOOP -->
           {% for m in models %}
