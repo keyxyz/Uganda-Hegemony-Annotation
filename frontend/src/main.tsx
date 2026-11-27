@@ -1,0 +1,112 @@
+import { lazy, StrictMode, Suspense } from "react"
+import { createRoot } from "react-dom/client"
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
+import { ThemeProvider } from "next-themes"
+import { createBrowserRouter, Navigate, RouterProvider } from "react-router"
+
+import "./index.css"
+import { AppShell, FullPageSpinner, PublicOrApp, RequireAdmin, RequireAuth, type RouteHandle } from "@/components/app-layout"
+import { Toaster } from "@/components/ui/sonner"
+import { TooltipProvider } from "@/components/ui/tooltip"
+import { ApiError } from "@/lib/api"
+import { useMe } from "@/lib/session"
+import AccountPage from "@/routes/account"
+const AdminAnnotationsPage = lazy(() => import("@/routes/admin-annotations"))
+const AdminDashboardPage = lazy(() => import("@/routes/admin-dashboard"))
+const AdminUsersPage = lazy(() => import("@/routes/admin-users"))
+import AnnotatePage from "@/routes/annotate"
+import AnnotationViewPage from "@/routes/annotation-view"
+import ExamplesPage from "@/routes/examples"
+import LoginPage from "@/routes/login"
+import MyAnnotationsPage from "@/routes/my-annotations"
+import NotFoundPage from "@/routes/not-found"
+import NotesPage from "@/routes/notes"
+const PeerReviewFormPage = lazy(() => import("@/routes/peer-review-form"))
+const PeerReviewQueuePage = lazy(() => import("@/routes/peer-review-queue"))
+import ReferencesPage from "@/routes/references"
+import WelcomePage from "@/routes/welcome"
+
+const queryClient = new QueryClient({
+  defaultOptions: {
+    queries: {
+      refetchOnWindowFocus: false,
+      retry: (count, err) => !(err instanceof ApiError && err.status >= 400 && err.status < 500) && count < 2,
+    },
+  },
+})
+
+function Home() {
+  const { data: me } = useMe()
+  return <Navigate to={me?.role === "admin" ? "/admin" : "/annotations"} replace />
+}
+
+const h = (handle: RouteHandle) => handle
+
+const router = createBrowserRouter([
+  { path: "/login", element: <LoginPage /> },
+  { path: "/welcome", element: <WelcomePage /> },
+  {
+    element: <PublicOrApp />,
+    children: [
+      { path: "/references", element: <ReferencesPage />, handle: h({ crumb: "Axis reference" }) },
+      { path: "/examples", element: <ExamplesPage />, handle: h({ crumb: "Examples" }) },
+    ],
+  },
+  {
+    element: <RequireAuth />,
+    children: [
+      {
+        element: <AppShell />,
+        children: [
+          { index: true, element: <Home /> },
+          // One route for new (/annotate) and existing (/annotate/<id>) annotations, so the
+          // editor isn't remounted when a new annotation gets its id on first save.
+          { path: "/annotate/:id?", element: <AnnotatePage />, handle: h({ crumb: "Annotate" }) },
+          { path: "/annotations", element: <MyAnnotationsPage />, handle: h({ crumb: "My annotations" }) },
+          {
+            path: "/annotations/:id",
+            element: <AnnotationViewPage />,
+            handle: h({ crumb: "Annotation", parent: { label: "My annotations", to: "/annotations" } }),
+          },
+          { path: "/notes", element: <NotesPage />, handle: h({ crumb: "Notes" }) },
+          { path: "/peer-review", element: <PeerReviewQueuePage />, handle: h({ crumb: "Peer review" }) },
+          {
+            path: "/peer-review/:id",
+            element: <PeerReviewFormPage />,
+            handle: h({ crumb: "Review annotation", parent: { label: "Peer review", to: "/peer-review" } }),
+          },
+          { path: "/account", element: <AccountPage />, handle: h({ crumb: "Account settings" }) },
+          {
+            element: <RequireAdmin />,
+            children: [
+              { path: "/admin", element: <AdminDashboardPage />, handle: h({ crumb: "Dashboard" }) },
+              { path: "/admin/annotations", element: <AdminAnnotationsPage />, handle: h({ crumb: "All annotations" }) },
+              {
+                path: "/admin/annotations/:id",
+                element: <AnnotationViewPage />,
+                handle: h({ crumb: "Annotation", parent: { label: "All annotations", to: "/admin/annotations" } }),
+              },
+              { path: "/admin/users", element: <AdminUsersPage />, handle: h({ crumb: "Users" }) },
+            ],
+          },
+          { path: "*", element: <NotFoundPage />, handle: h({ crumb: "Not found" }) },
+        ],
+      },
+    ],
+  },
+])
+
+createRoot(document.getElementById("root")!).render(
+  <StrictMode>
+    <ThemeProvider attribute="class" defaultTheme="system" enableSystem disableTransitionOnChange>
+      <QueryClientProvider client={queryClient}>
+        <TooltipProvider delayDuration={300}>
+          <Suspense fallback={<FullPageSpinner />}>
+            <RouterProvider router={router} />
+          </Suspense>
+          <Toaster richColors position="top-right" />
+        </TooltipProvider>
+      </QueryClientProvider>
+    </ThemeProvider>
+  </StrictMode>,
+)

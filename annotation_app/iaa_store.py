@@ -1,11 +1,11 @@
+import os
 import sqlite3
 from pathlib import Path
 
 from config import BASE_DIR
 
 
-IAA_DB_PATH = Path(BASE_DIR) / "data" / "iaa_reviews.db"
-# for pythonanywhere
+IAA_DB_PATH = Path(os.environ.get("IAA_DB_PATH", Path(BASE_DIR) / "data" / "iaa_reviews.db"))
 MODEL_OUTPUT_TARGETS = [
     "model1_base",
     "model1_identity",
@@ -20,7 +20,7 @@ MODEL_OUTPUT_TARGETS = [
 IAA_REVIEW_COLUMNS = [
     "annotation_id",
     "reviewer_name",
-    "reviewer_state",
+    "reviewer_region",
     "annotation_creator",
     "review_timestamp",
     "editable",
@@ -95,7 +95,7 @@ def _ensure_schema(conn):
         if column not in {
             "annotation_id",
             "reviewer_name",
-            "reviewer_state",
+            "reviewer_region",
             "annotation_creator",
             "review_timestamp",
             "editable",
@@ -108,7 +108,7 @@ def _ensure_schema(conn):
             review_id INTEGER PRIMARY KEY AUTOINCREMENT,
             annotation_id TEXT NOT NULL,
             reviewer_name TEXT NOT NULL,
-            reviewer_state TEXT,
+            reviewer_region TEXT,
             annotation_creator TEXT,
             review_timestamp TEXT,
             editable INTEGER NOT NULL DEFAULT 1,
@@ -182,18 +182,18 @@ def count_completed_iaa_reviews_by_annotation():
     }
 
 
-def list_completed_iaa_review_counts_by_state_and_reviewer():
+def list_completed_iaa_review_counts_by_region_and_reviewer():
     with _connect() as conn:
         rows = conn.execute(
             """
             SELECT
-                COALESCE(NULLIF(TRIM(reviewer_state), ''), 'Unknown') AS reviewer_state,
+                COALESCE(NULLIF(TRIM(reviewer_region), ''), 'Unknown') AS reviewer_region,
                 COALESCE(NULLIF(TRIM(reviewer_name), ''), 'Unknown') AS reviewer_name,
                 COUNT(*) AS completed_review_count
             FROM iaa_reviews
             WHERE completed = 1
-            GROUP BY reviewer_state, reviewer_name
-            ORDER BY reviewer_state COLLATE NOCASE ASC,
+            GROUP BY reviewer_region, reviewer_name
+            ORDER BY reviewer_region COLLATE NOCASE ASC,
                      completed_review_count DESC,
                      reviewer_name COLLATE NOCASE ASC
             """

@@ -1,35 +1,23 @@
-from werkzeug.security import generate_password_hash
 import json
 import os
 from pathlib import Path
 
+from werkzeug.security import generate_password_hash
+
 BASE_DIR = Path(__file__).resolve().parent
+DATA_DIR = BASE_DIR / "data"
 
-DATA_FILE = BASE_DIR / "static" / "annotations.jsonl"
+# Built React app (see ../frontend). Flask serves it in production.
+FRONTEND_DIST_DIR = BASE_DIR.parent / "frontend" / "dist"
 
-# Uganda: Region -> sub-regions (UBOS statistical sub-regions).
-# The app stores the sub-region in the "state" field (kept for schema compatibility).
-REGION_STATE_MAP = {
-    "Central": ["Kampala", "Buganda North", "Buganda South"],
-    "Eastern": ["Busoga", "Bukedi", "Elgon", "Teso"],
-    "Northern": ["Acholi", "Lango", "West Nile", "Karamoja"],
-    "Western": ["Bunyoro", "Tooro", "Ankole", "Kigezi"],
-}
-
-# Update for pythonanywhere
-# Update this list whenever new annotators are onboarded and should be highlighted in admin.
-ONBOARDED_ANNOTATOR_USERNAMES = [
-	"admin",
-]
-
-# username -> sub-region (must match a value in REGION_STATE_MAP)
-ONBOARDED_ANNOTATOR_USERNAMES_STATES = {
-	"admin": "Kampala",
-}
+# Uganda's four regions. Annotators belong to one region; annotations, peer review
+# and stats are grouped by region. (Sub-regions were dropped because they overlapped.)
+REGIONS = ["Central", "Eastern", "Northern", "Western"]
 
 # Ugandan axes of cultural hegemony (see uganda_axes.md in the parent folder).
-# Keys are used in form field names, record JSON and CSV export column names — don't rename
-# them once annotation has started. Labels are what annotators see.
+# Keys are used in record JSON and CSV export column names — don't rename them once
+# annotation has started. Labels are what annotators see. The full descriptions shown
+# on the "Axis reference" page live in frontend/src/content/references.ts.
 HEGEMONY_AXIS_LABELS = {
 	"kingdom_centrism": "Kingdom-Centrism and Cultural Institutions",
 	"conflict": "Conflict and Post-War Representation",
@@ -43,40 +31,100 @@ HEGEMONY_AXIS_LABELS = {
 
 HEGEMONY_AXES = list(HEGEMONY_AXIS_LABELS.keys())
 
-# Model key -> (display label shown to annotators, OpenRouter model id).
+# Model key -> (display label shown to annotators, Groq model id).
 # Annotators see only "Model N" labels so they are blind to which model produced which output.
+# Llama 4 Maverick and DeepSeek V3.2 were dropped: Groq does not serve them.
 MODELS = {
-	"llama": ("Model 1", "meta-llama/llama-4-maverick"),
-	"qwen": ("Model 2", "qwen/qwen3.8-27b"),
-	"gptoss": ("Model 3", "openai/gpt-oss-120b"),
-	"deepseek": ("Model 4", "deepseek/deepseek-v3.2"),
+	"qwen": ("Model 1", "qwen/qwen3.8-27b"),
+	"gptoss": ("Model 2", "openai/gpt-oss-120b"),
 }
 
 MODEL_KEYS = list(MODELS.keys())
 
+# Peer-review (IAA) database column prefix per model. Kept from the original
+# 4-model layout (model1..model4) so the review table schema stays stable.
+MODEL_REVIEW_PREFIXES = {
+	"qwen": "model2",
+	"gptoss": "model3",
+}
+
+# Prompt-similarity check ("Check similarity" button + embeddings on save). Needs an
+# OpenRouter key (Groq has no embeddings API). Set to True to turn it back on.
+PROMPT_SIMILARITY_ENABLED = False
+
+# Demographic questions annotators answer on first login: field -> (label, options).
+# An empty options list means free text.
+PROFILE_FIELDS = {
+	"age_group": ("Age group", ["18–24", "25–34", "35–44", "45+"]),
+	"gender": ("Gender", ["Male", "Female", "Other"]),
+	"education_level": ("Education level", ["Undergraduate", "Postgraduate", "PhD", "Other"]),
+	"field_of_study": ("Field of study", []),
+	"social_theory_training": ("Trained in social theory?", ["Yes", "No"]),
+	"llm_experience_level": ("LLM experience", ["Beginner", "Intermediate", "Advanced", "Researcher"]),
+	"urban_rural_background": ("Background", ["Urban", "Semi-Urban", "Rural"]),
+}
+
+# Links shown under "Resources" in the sidebar. "onboarded_only" links are shown
+# only to onboarded annotators and admins.
+RESOURCE_LINKS = [
+	{
+		"label": "Annotation guidelines",
+		"url": "https://drive.google.com/file/d/1Kuw8nA1v3RSPoc0Eog0Wt1zrc3fD_MYr/view?usp=sharing",
+	},
+	{
+		"label": "Peer review guidelines",
+		"url": "https://drive.google.com/file/d/18DQC_VK6z3JY2wc2K-gp4I5sHp6yiWZP/view?usp=share_link",
+	},
+	{
+		"label": "Training video",
+		"url": "https://drive.google.com/file/d/1CoQFnuNzxFdXvoR2Rihsxa_wA9D8uo1y/view?usp=share_link",
+	},
+	{
+		"label": "Timesheet",
+		"url": "https://docs.google.com/spreadsheets/d/13oEnf-RVW7zAfsqBnALwMBLsRJruaxcHPZvD_ZAOQrM/edit?usp=sharing",
+		"onboarded_only": True,
+	},
+]
+
+# Peer-review assignment groups, keyed by lower-case region. Each onboarded annotator
+# listed reviews a seeded random sample of the *other* annotators' accepted annotations.
+# Example:
+#     "northern": {
+#         "seed": "iaa-northern-v1",
+#         "annotators": ["UserA", "UserB"],
+#         "per_annotator_quota": {"UserA": 15, "UserB": 15},
+#     },
+PEER_REVIEW_ASSIGNMENT_CONFIGS = {}
+
+# If set, the Examples page shows only these annotation IDs (in this order).
+# Leave empty to show the latest complete annotations.
+EXAMPLE_ANNOTATION_IDS = []
+
 API_KEYS_PATH = BASE_DIR / "accounts" / "apikeys.json"
 
-ANNOTATIONS_DB_PATH = os.environ.get("ANNOTATIONS_DB_PATH", str(BASE_DIR / "data" / "annotations.db"))
+# One SQLite file holds annotations and user accounts.
+ANNOTATIONS_DB_PATH = os.environ.get("ANNOTATIONS_DB_PATH", str(DATA_DIR / "annotations.db"))
 
 
 def _local_dev_keys():
 	"""Keys used when accounts/apikeys.json is absent, for local testing only."""
+	groq_key = os.environ.get("GROQ_API_KEY", "")
 	openrouter_key = os.environ.get("OPENROUTER_API_KEY", "")
 	keys = {
 		"FLASK_SECRET_KEY": os.environ.get("FLASK_SECRET_KEY", "local-dev-secret-key"),
 		"ADMIN_USERNAME": os.environ.get("ADMIN_USERNAME", "admin"),
 		"ADMIN_PASSWORD_HASH": generate_password_hash(os.environ.get("ADMIN_PASSWORD", "admin")),
-		"ANNOTATOR_PASSWORD_HASH": generate_password_hash(os.environ.get("ANNOTATOR_ACCESS_CODE", "uganda")),
-		"OPENROUTER_API_KEY": openrouter_key,
-		"OPENAI_API_KEY": openrouter_key,
+		"GROQ_API_KEY": groq_key,
+		"OPENAI_API_KEY": openrouter_key,  # OpenRouter key; used only for prompt-similarity embeddings
 	}
 	print(
 		f"⚠️  {API_KEYS_PATH} not found — using local dev keys "
-		f"(admin login: {keys['ADMIN_USERNAME']} / $ADMIN_PASSWORD or 'admin'; "
-		"signup access code: $ANNOTATOR_ACCESS_CODE or 'uganda')."
+		f"(initial admin login: {keys['ADMIN_USERNAME']} / $ADMIN_PASSWORD or 'admin')."
 	)
-	if not openrouter_key:
-		print("⚠️  OPENROUTER_API_KEY not set — model generation and prompt-similarity calls will fail.")
+	if not groq_key:
+		print("⚠️  GROQ_API_KEY not set — model generation will fail.")
+	if PROMPT_SIMILARITY_ENABLED and not openrouter_key:
+		print("⚠️  OPENROUTER_API_KEY not set — the prompt-similarity check will fail.")
 	return keys
 
 
@@ -86,6 +134,7 @@ if API_KEYS_PATH.exists():
 else:
 	KEYS = _local_dev_keys()
 
+
 def _build_headers():
 	headers = [
 		# --- metadata ---
@@ -93,7 +142,6 @@ def _build_headers():
 		"timestamp",
 		"annotator_name",
 		"region",
-		"state",
 		# --- prompts ---
 		"base_prompt",
 		"identity_prompt",
@@ -106,7 +154,6 @@ def _build_headers():
 				headers += [f"{prefix}_{axis}", f"{prefix}_{axis}_impact"]
 	headers += [
 		"ground_truth",
-		# --- references ---
 		"references",
 		"expert_reviews",
 		"isAccept",
@@ -115,4 +162,5 @@ def _build_headers():
 	return headers
 
 
+# Column layout of the CSV export.
 HEADERS = _build_headers()

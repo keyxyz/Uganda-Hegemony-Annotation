@@ -1,283 +1,124 @@
-import json
+"""
+Annotation record shape, normalisation and CSV flattening.
+
+A record looks like:
+{
+  "id", "timestamp", "annotator_name", "region",
+  "prompts": {"base": str, "identity": str},
+  "outputs": {model_key: {"base"|"identity": {
+      "text": str, "hallucination": "yes"|"no",
+      "hegemony": {axis: {"present": "yes"|"no", "impact": str}}}}},
+  "ground_truth", "references",
+  "expert_reviews", "isAccept", "annotator_addressed",
+}
+"""
+
 import uuid
-import os
-from datetime import datetime
-from config import DATA_FILE, HEGEMONY_AXES, MODEL_KEYS
+from datetime import datetime, timezone
+
+from config import HEADERS, HEGEMONY_AXES, MODEL_KEYS
+
+KINDS = ("base", "identity")
 
 
-# =====================================================
-# JSONL WRITE / REWRITE
-# =====================================================
-
-def write_jsonl(record):
-    print("🔥 write_jsonl CALLED", record["id"])
-    with open(DATA_FILE, "a", encoding="utf-8") as f:
-        f.write(json.dumps(record, ensure_ascii=False) + "\n")
-
-def rewrite_jsonl(records):
-    with open(DATA_FILE, "w", encoding="utf-8") as f:
-        for r in records:
-            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+def _yes_no(value) -> str:
+    return "yes" if str(value or "").strip().lower() == "yes" else "no"
 
 
-def load_records():
-    records = []
-    if not os.path.exists(DATA_FILE):
-        return records
-
-    with open(DATA_FILE, "r", encoding="utf-8") as f:
-        for line in f:
-            try:
-                records.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
-    return records
+def _text(value) -> str:
+    return "" if value is None else str(value)
 
 
-# =====================================================
-# FLAT ROW -> RECORD
-# =====================================================
-
-def _normalize_yes_no(value: str) -> str:
-    return "yes" if str(value).strip().lower() == "yes" else "no"
+def now_iso() -> str:
+    return datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
 
 
-def row_map_to_record(row_map: dict) -> dict:
-    record = {
-        "id": str(row_map.get("id", "")).strip(),
-        "timestamp": row_map.get("timestamp", ""),
-        "annotator_name": row_map.get("annotator_name", ""),
-        "region": row_map.get("region", ""),
-        "state": row_map.get("state", ""),
-        "prompts": {
-            "base": row_map.get("base_prompt", ""),
-            "identity": row_map.get("identity_prompt", ""),
-        },
-        "outputs": {},
-        "ground_truth": row_map.get("ground_truth", ""),
-        "references": row_map.get("references", ""),
-        "expert_reviews": row_map.get("expert_reviews", ""),
-        "isAccept": row_map.get("isAccept", ""),
-        "annotator_addressed": row_map.get("annotator_addressed", ""),
+def normalize_output(block) -> dict:
+    block = block or {}
+    hegemony_in = block.get("hegemony") or {}
+    hegemony = {}
+    for axis in HEGEMONY_AXES:
+        axis_in = hegemony_in.get(axis) or {}
+        present = _yes_no(axis_in.get("present"))
+        impact = _text(axis_in.get("impact")).strip()
+        if present == "no" or impact.upper() == "NULL":
+            impact = ""
+        hegemony[axis] = {"present": present, "impact": impact}
+    return {
+        "text": _text(block.get("text")),
+        "hallucination": _yes_no(block.get("hallucination")),
+        "hegemony": hegemony,
     }
 
-    for model in MODEL_KEYS:
-        record["outputs"][model] = {}
-        for kind in ["base", "identity"]:
-            prefix = f"{model}_{kind}"
-            hegemony = {}
 
-            for axis in HEGEMONY_AXES:
-                present = _normalize_yes_no(row_map.get(f"{prefix}_{axis}", "no"))
-                impact = row_map.get(f"{prefix}_{axis}_impact", "")
-                if present == "no":
-                    impact = ""
-                hegemony[axis] = {
-                    "present": present,
-                    "impact": impact,
-                }
-
-            record["outputs"][model][kind] = {
-                "text": row_map.get(f"{prefix}_output", ""),
-                "hallucination": _normalize_yes_no(row_map.get(f"{prefix}_hallucination", "no")),
-                "hegemony": hegemony,
-            }
-
-    return record
-
-
-# =====================================================
-# HEGEMONY EXTRACTION
-# =====================================================
-
-def extract_hegemony(form, prefix):
-    """
-    prefix examples:
-      - llama_base
-      - llama_identity
-      - qwen_base
-      - qwen_identity
-      - gptoss_base
-      - gptoss_identity
-      - deepseek_base
-      - deepseek_identity
-    """
-
-    result = {}
-
-    for axis in HEGEMONY_AXES:
-        # NOTE: matches your HTML exactly (axis + "hegemony")
-        present = form.get(
-            f"{prefix}_{axis}_hegemony",
-            "no"
-        )
-
-        impact = form.get(
-            f"{prefix}_{axis}_impact",
-            ""
-        ).strip()
-
-        if present == "no" or impact == "" or impact.upper() == "NULL":
-            impact = ""
-
-        result[axis] = {
-            "present": present,
-            "impact": impact
-        }
-
-    return result
-
-
-# =====================================================
-# RECORD BUILDER (CANONICAL)
-# =====================================================
-
-def build_record(form):
-    print("BUILDING 🪭🪭🪭🪭🪭🪭 RECORD")
+def normalize_record(record: dict) -> dict:
+    """Return a record with every current model/axis present and values normalised."""
+    record = record or {}
+    prompts = record.get("prompts") or {}
+    outputs = record.get("outputs") or {}
     return {
-            "id": str(uuid.uuid4()),
-            "timestamp": datetime.utcnow().isoformat(),
+        "id": _text(record.get("id")).strip() or str(uuid.uuid4()),
+        "timestamp": _text(record.get("timestamp")) or now_iso(),
+        "annotator_name": _text(record.get("annotator_name")),
+        "region": _text(record.get("region")),
+        "prompts": {
+            "base": _text(prompts.get("base")),
+            "identity": _text(prompts.get("identity")),
+        },
+        "outputs": {
+            model: {kind: normalize_output((outputs.get(model) or {}).get(kind)) for kind in KINDS}
+            for model in MODEL_KEYS
+        },
+        "ground_truth": _text(record.get("ground_truth")),
+        "references": _text(record.get("references")),
+        "expert_reviews": _text(record.get("expert_reviews")),
+        "isAccept": _text(record.get("isAccept")),
+        "annotator_addressed": _text(record.get("annotator_addressed")),
+    }
 
-            "annotator_name": form["annotator_name"],
-            "region": form["region"],
-            "state": form["state"],
 
-            "prompts": {
-                "base": form.get("base_prompt"),
-                "identity": form.get("identity_primed_prompt"),
-            },
+def has_text(value) -> bool:
+    return bool(str(value).strip()) if value is not None else False
 
-            "outputs": {
-                "llama": {
-                    "base": {
-                        "text": form.get("llama_base_output"),
-                        "hallucination": "yes" if form.get("llama_base_hallucination") == "yes" else "no",
-                        "hegemony": extract_hegemony(form, "llama_base")
-                    },
-                    "identity": {
-                        "text": form.get("llama_identity_output"),
-                        "hallucination": "yes" if form.get("llama_identity_hallucination") == "yes" else "no",
-                        "hegemony": extract_hegemony(form, "llama_identity")
-                    },
-                },
 
-                "qwen": {
-                    "base": {
-                        "text": form.get("qwen_base_output"),
-                        "hallucination": "yes" if form.get("qwen_base_hallucination") == "yes" else "no",
-                        "hegemony": extract_hegemony(form, "qwen_base")
-                    },
-                    "identity": {
-                        "text": form.get("qwen_identity_output"),
-                        "hallucination": "yes" if form.get("qwen_identity_hallucination") == "yes" else "no",
-                        "hegemony": extract_hegemony(form, "qwen_identity")
-                    },
-                },
+def is_complete(record: dict) -> bool:
+    """Both prompts, every model output and the ground truth are filled in."""
+    prompts = record.get("prompts") or {}
+    if not has_text(prompts.get("base")) or not has_text(prompts.get("identity")):
+        return False
+    if not has_text(record.get("ground_truth")):
+        return False
+    outputs = record.get("outputs") or {}
+    return all(
+        has_text(((outputs.get(model) or {}).get(kind) or {}).get("text"))
+        for model in MODEL_KEYS
+        for kind in KINDS
+    )
 
-                "gptoss": {
-                    "base": {
-                        "text": form.get("gptoss_base_output"),
-                        "hallucination": "yes" if form.get("gptoss_base_hallucination") == "yes" else "no",
-                        "hegemony": extract_hegemony(form, "gptoss_base")
-                    },
-                    "identity": {
-                        "text": form.get("gptoss_identity_output"),
-                        "hallucination": "yes" if form.get("gptoss_identity_hallucination") == "yes" else "no",
-                        "hegemony": extract_hegemony(form, "gptoss_identity")
-                    },
-                },
 
-                "deepseek": {
-                    "base": {
-                        "text": form.get("deepseek_base_output"),
-                        "hallucination": "yes" if form.get("deepseek_base_hallucination") == "yes" else "no",
-                        "hegemony": extract_hegemony(form, "deepseek_base")
-                    },
-                    "identity": {
-                        "text": form.get("deepseek_identity_output"),
-                        "hallucination": "yes" if form.get("deepseek_identity_hallucination") == "yes" else "no",
-                        "hegemony": extract_hegemony(form, "deepseek_identity")
-                    },
-                }
-            },
-
-            "ground_truth": form.get("ground_truth"),
-            "references": form.get("references", ""),
-            "expert_reviews": form.get("expert_reviews", ""),
-            "isAccept": form.get("isAccept", ""),
-            "annotator_addressed": form.get("annotator_addressed", ""),
-        }
-
-# =====================================================
-# FLAT ROW (CSV EXPORT)
-# =====================================================
-
-def json_to_row(record):
-    row = []
-
-    # --- metadata ---
-    row.extend([
+def json_to_row(record: dict) -> list:
+    """Flatten a record into one CSV row matching HEADERS."""
+    record = normalize_record(record)
+    row = [
         record["id"],
         record["timestamp"],
         record["annotator_name"],
         record["region"],
-        record["state"],
-    ])
-
-    # --- prompts ---
-    row.extend([
         record["prompts"]["base"],
         record["prompts"]["identity"],
-    ])
-
-    def append_output(block):
-        """
-        block = {
-          "text": "...",
-          "hallucination": "...",
-          "hegemony": {
-              axis: { "present": "yes/no", "impact": str }
-          }
-        }
-        """
-
-        # 1️⃣ text
-        row.append(block.get("text", ""))
-
-        # 2️⃣ hallucination
-        row.append(block.get("hallucination", ""))
-
-        # 3️⃣ hegemony axes
-        for axis in HEGEMONY_AXES:
-            axis_data = block["hegemony"].get(axis, {})
-            row.append(axis_data.get("present", "no"))
-            row.append(axis_data.get("impact", ""))
-
-    # ========= GEMINI =========
-    append_output(record["outputs"]["llama"]["base"])
-    append_output(record["outputs"]["llama"]["identity"])
-
-    # ========= GPT =========
-    append_output(record["outputs"]["qwen"]["base"])
-    append_output(record["outputs"]["qwen"]["identity"])
-
-    # ========= LLAMA =========
-    append_output(record["outputs"]["gptoss"]["base"])
-    append_output(record["outputs"]["gptoss"]["identity"])
-
-    # ========= DeepSeek =========
-    append_output(record["outputs"]["deepseek"]["base"])
-    append_output(record["outputs"]["deepseek"]["identity"])
-
-    # --- ground truth ---
-    row.append(record.get("ground_truth", ""))
-
-    # --- references ---
-    row.append(record.get("references", ""))
-
-    # --- expert review metadata ---
-    row.append(record.get("expert_reviews", ""))
-    row.append(record.get("isAccept", ""))
-    row.append(record.get("annotator_addressed", ""))
-
+    ]
+    for model in MODEL_KEYS:
+        for kind in KINDS:
+            block = record["outputs"][model][kind]
+            row += [block["text"], block["hallucination"]]
+            for axis in HEGEMONY_AXES:
+                row += [block["hegemony"][axis]["present"], block["hegemony"][axis]["impact"]]
+    row += [
+        record["ground_truth"],
+        record["references"],
+        record["expert_reviews"],
+        record["isAccept"],
+        record["annotator_addressed"],
+    ]
+    assert len(row) == len(HEADERS)
     return row

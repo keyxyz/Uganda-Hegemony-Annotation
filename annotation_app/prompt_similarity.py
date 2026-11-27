@@ -6,7 +6,7 @@ from json import JSONDecodeError
 
 import requests
 
-from config import KEYS
+from config import DATA_DIR, KEYS
 
 OPENROUTER_EMBEDDING_URL = "https://openrouter.ai/api/v1/embeddings"
 OPENROUTER_EMBEDDING_MODEL = "sentence-transformers/all-minilm-l6-v2"
@@ -15,7 +15,7 @@ PROMPT_SIM_THRESHOLD = 0.65
 PROMPT_SIM_NEAR_DUP_THRESHOLD = 0.9
 PROMPT_SIM_MIN_CHARS = 40
 PROMPT_SIM_TOP_K = 5
-PROMPT_EMBEDDING_INDEX_PATH = "annotation_app/data/prompt_embeddings.json"
+PROMPT_EMBEDDING_INDEX_PATH = str(DATA_DIR / "prompt_embeddings.json")
 
 
 def _ensure_index_dir():
@@ -43,7 +43,7 @@ def embed_prompt_openrouter(prompt):
     response = requests.post(
         OPENROUTER_EMBEDDING_URL,
         headers={
-            "Authorization": f"Bearer {KEYS['OPENAI_API_KEY']}",
+            "Authorization": f"Bearer {KEYS.get('OPENAI_API_KEY', '')}",
             "Content-Type": "application/json",
         },
         data=json.dumps({
@@ -100,14 +100,14 @@ def save_prompt_index(index_data):
     os.replace(tmp_path, PROMPT_EMBEDDING_INDEX_PATH)
 
 
-def upsert_prompt_embedding(annotation_id, state, base_prompt, embedding):
+def upsert_prompt_embedding(annotation_id, region, base_prompt, embedding):
     if not annotation_id:
         raise ValueError("annotation_id is required for embedding upsert")
 
     index_data = load_prompt_index()
     index_data["items"][annotation_id] = {
         "annotation_id": annotation_id,
-        "state": state or "",
+        "region": region or "",
         "base_prompt": base_prompt or "",
         "embedding": embedding,
         "updated_at": datetime.utcnow().isoformat(),
@@ -127,16 +127,16 @@ def remove_prompt_embedding(annotation_id):
 
 def upsert_prompt_embedding_for_record(record):
     annotation_id = record.get("id")
-    state = record.get("state", "")
+    region = record.get("region", "")
     base_prompt = record.get("prompts", {}).get("base", "")
     if not base_prompt or _normalize_header(base_prompt) == "":
         return
 
     embedding = embed_prompt_openrouter(base_prompt)
-    upsert_prompt_embedding(annotation_id, state, base_prompt, embedding)
+    upsert_prompt_embedding(annotation_id, region, base_prompt, embedding)
 
 
-def find_similar_for_state(prompt, state, threshold=PROMPT_SIM_THRESHOLD, top_k=PROMPT_SIM_TOP_K, exclude_annotation_id=None):
+def find_similar_for_region(prompt, region, threshold=PROMPT_SIM_THRESHOLD, top_k=PROMPT_SIM_TOP_K, exclude_annotation_id=None):
     query_embedding = embed_prompt_openrouter(prompt)
     index_data = load_prompt_index()
     items = index_data.get("items", {})
@@ -146,8 +146,7 @@ def find_similar_for_state(prompt, state, threshold=PROMPT_SIM_THRESHOLD, top_k=
         if exclude_annotation_id and annotation_id == exclude_annotation_id:
             continue
 
-        item_state = item.get("state", "")
-        if item_state != state:
+        if item.get("region", "") != region:
             continue
 
         base_prompt = item.get("base_prompt", "")

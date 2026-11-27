@@ -1,1734 +1,774 @@
-# app.py
-from flask import Flask, render_template, request, redirect, jsonify, url_for, abort, Response, send_from_directory
-from storage import *
-from flask import session
-import json
-from config import *
-from annotation_db import *
-from llm import *
-import secrets
-from werkzeug.security import check_password_hash, generate_password_hash
-from functools import wraps
-from auth import auth_bp, load_annotators
-from draft_store import *
-from datetime import datetime
-import uuid
+"""
+Uganda Hegemony Annotation portal — JSON API + the built React app.
+
+All data endpoints live under /api. Every other path serves the single-page app
+from ../frontend/dist (run `npm run build` in ../frontend), so client-side routes
+like /annotate or /admin/users work on refresh.
+"""
+
+import csv
+import io
 from collections import Counter, defaultdict
-from prompt_similarity import (
-    PROMPT_SIM_THRESHOLD,
-    PROMPT_SIM_TOP_K,
-    PROMPT_SIM_MIN_CHARS,
-    PROMPT_SIM_NEAR_DUP_THRESHOLD,
-    find_similar_for_state,
-    upsert_prompt_embedding_for_record,
-    remove_prompt_embedding,
+from datetime import datetime
+from functools import wraps
+
+from flask import Flask, Response, abort, g, jsonify, request, send_from_directory, session
+
+import users_store
+from annotation_db import delete_records, get_record, load_annotation_records, save_record
+from config import (
+    BASE_DIR,
+    EXAMPLE_ANNOTATION_IDS,
+    FRONTEND_DIST_DIR,
+    HEADERS,
+    HEGEMONY_AXIS_LABELS,
+    HEGEMONY_AXES,
+    KEYS,
+    MODEL_REVIEW_PREFIXES,
+    MODELS,
+    PROFILE_FIELDS,
+    PROMPT_SIMILARITY_ENABLED,
+    REGIONS,
+    RESOURCE_LINKS,
 )
-from notes_store import list_notes, save_note, delete_note
 from iaa_store import (
     IAA_REVIEW_COLUMNS,
     count_completed_iaa_reviews_by_annotation,
     fetch_iaa_review,
     initialize_iaa_storage,
     list_completed_iaa_annotation_ids_for_reviewer,
-    list_completed_iaa_review_counts_by_state_and_reviewer,
+    list_completed_iaa_review_counts_by_region_and_reviewer,
     list_iaa_reviews_for_export,
     save_iaa_review,
 )
-import csv
-import io
-import random
-from urllib.parse import urlencode
+from llm import generate_output
+from notes_store import delete_note, list_notes, save_note
+from peer_review import (
+    assigned_records,
+    build_review_payload,
+    can_peer_review,
+    is_accepted,
+    review_row_to_answers,
+)
+from prompt_similarity import (
+    PROMPT_SIM_MIN_CHARS,
+    PROMPT_SIM_NEAR_DUP_THRESHOLD,
+    PROMPT_SIM_THRESHOLD,
+    PROMPT_SIM_TOP_K,
+    find_similar_for_region,
+    remove_prompt_embedding,
+    upsert_prompt_embedding_for_record,
+)
+from storage import is_complete, json_to_row, normalize_record, now_iso
 
-app = Flask(__name__)
+PEER_REVIEW_GUIDELINES_PDF = "Inter-Annotator-Review-Guidelines.pdf"
+
+app = Flask(__name__, static_folder=None)
 app.secret_key = KEYS["FLASK_SECRET_KEY"]
-app.register_blueprint(auth_bp)
+app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax")
 initialize_iaa_storage()
 
-# If set, /examples will show only these annotation IDs (in this exact order).
-# Leave empty to use automatic latest-complete sampling.
-EXAMPLE_ANNOTATION_IDS = []
 
-IAR_GUIDELINES_FILENAME = "Inter-Annotator-Review-Guidelines.pdf"
-IAR_ASSIGNMENTS_FILENAME = "inter_annotator_review_assignments.json"
+# ============================================================ helpers
 
-
-def _normalize_username(value):
-    return " ".join(str(value or "").split()).casefold()
+class ApiError(Exception):
+    def __init__(self, message, status=400):
+        super().__init__(message)
+        self.message = message
+        self.status = status
 
 
-ONBOARDED_ANNOTATOR_SET = {
-    _normalize_username(username)
-    for username in ONBOARDED_ANNOTATOR_USERNAMES
-    if _normalize_username(username)
-}
+@app.errorhandler(ApiError)
+def _handle_api_error(e):
+    return jsonify({"error": e.message}), e.status
 
-ONBOARDED_ANNOTATOR_STATE_MAP = {
-    _normalize_username(username): str(state_name or "").strip()
-    for username, state_name in ONBOARDED_ANNOTATOR_USERNAMES_STATES.items()
-    if _normalize_username(username)
-}
 
-# Temporary IAA access overrides: normalized username -> sub-region.
-TEMP_INTER_ANNOTATOR_REVIEW_ACCESS = {}
+@app.errorhandler(ValueError)
+def _handle_value_error(e):
+    return jsonify({"error": str(e)}), 400
 
-# Let one user see another's IAA assignment: normalized username -> normalized username.
-TEMP_INTER_ANNOTATOR_REVIEW_USER_ALIAS = {}
-
-# Inter-annotator review groups, keyed by lower-case sub-region. Example:
-#     "acholi": {
-#         "seed": "iaa-acholi-v1",
-#         "annotators": ["UserA", "UserB"],
-#         "per_annotator_quota": {"UserA": 15, "UserB": 15},
-#     },
-STATE_REVIEW_ASSIGNMENT_CONFIGS = {}
 
 @app.before_request
-def validate_session():
-    try:
-        _ = session.get("user")
-    except Exception:
-        session.clear()
+def _load_user_and_guard_csrf():
+    g.user = None
+    username = session.get("username")
+    if username:
+        user = users_store.get_user(username)
+        if user and user["active"]:
+            g.user = user
+        else:
+            session.clear()
+    # Mutating API calls must be JSON: browsers can't send cross-site JSON without a
+    # CORS preflight, which (with SameSite=Lax cookies) blocks CSRF.
+    if (
+        request.path.startswith("/api/")
+        and request.method in ("POST", "PUT", "PATCH", "DELETE")
+        and not request.is_json
+    ):
+        return jsonify({"error": "Expected a JSON request body."}), 415
 
 
-@app.context_processor
-def inject_template_flags():
-    user = session.get("user") or {}
-    username = user.get("username")
-    return {
-        "show_timesheet_link": _normalize_username(username) in ONBOARDED_ANNOTATOR_SET,
-        "show_inter_annotator_review_link": _can_access_inter_annotator_review(user),
-        "hegemony_axes": HEGEMONY_AXES,
-        "hegemony_axis_labels": HEGEMONY_AXIS_LABELS,
-        "model_list": [{"key": key, "js": key, "label": label} for key, (label, _model_id) in MODELS.items()],
-    }
+def _onboarding_done(user) -> bool:
+    return user["role"] == "admin" or (user["profile_complete"] and not user["must_change_password"])
 
-def login_required(f):
-    @wraps(f)
-    def wrapper(*args, **kwargs):
-        if "user" not in session:
-            return redirect(url_for("auth.login"))
-        return f(*args, **kwargs)
-    return wrapper
+
+def login_required(allow_onboarding=False):
+    def decorator(f):
+        @wraps(f)
+        def wrapper(*args, **kwargs):
+            if not g.user:
+                raise ApiError("Please log in.", 401)
+            if not allow_onboarding and not _onboarding_done(g.user):
+                raise ApiError("Please complete your profile first.", 403)
+            return f(*args, **kwargs)
+        return wrapper
+    return decorator
+
 
 def admin_required(f):
     @wraps(f)
+    @login_required()
     def wrapper(*args, **kwargs):
-        user = session.get("user")
-        if not user or user["role"] != "admin":
-            abort(403)
+        if g.user["role"] != "admin":
+            raise ApiError("Admins only.", 403)
         return f(*args, **kwargs)
     return wrapper
 
 
-@app.route("/inter-annotator-review-guidelines.pdf")
-@login_required
-def inter_annotator_review_guidelines_pdf():
-    return send_from_directory(BASE_DIR / "static", IAR_GUIDELINES_FILENAME)
+def _json():
+    return request.get_json(silent=True) or {}
 
 
-def _safe_upsert_prompt_embedding(record):
+def _acceptance_status(value) -> str:
+    clean = str(value or "").strip().casefold().replace(" ", "_").replace("-", "_")
+    if not clean:
+        return "pending"
+    if clean in {"yes", "true", "1", "validated", "accepted", "approved"}:
+        return "accepted"
+    if clean in {"needs_restructuring", "restructure", "needsrestructuring"}:
+        return "needs_restructuring"
+    return "rejected"
+
+
+_STATUS_TO_STORED = {"accepted": "yes", "needs_restructuring": "needs_restructuring", "rejected": "no", "pending": ""}
+
+
+def _parse_ts(record):
+    raw = str(record.get("timestamp") or "").strip()
+    try:
+        return datetime.fromisoformat(raw.replace("Z", "+00:00")).replace(tzinfo=None)
+    except ValueError:
+        return None
+
+
+def _onboarded_usernames():
+    return {u["username"].casefold() for u in users_store.list_users() if u["onboarded"]}
+
+
+def _summary(record, review_counts, onboarded=None):
+    """Compact row for tables/lists."""
+    status = _acceptance_status(record.get("isAccept"))
+    reviews = review_counts.get(record["id"], 0)
+    return {
+        "id": record["id"],
+        "timestamp": record.get("timestamp", ""),
+        "annotator_name": record.get("annotator_name", ""),
+        "region": record.get("region", ""),
+        "base_prompt": (record.get("prompts") or {}).get("base", ""),
+        "identity_prompt": (record.get("prompts") or {}).get("identity", ""),
+        "complete": is_complete(record),
+        "status": status,
+        "has_expert_review": bool(str(record.get("expert_reviews") or "").strip()),
+        "annotator_addressed": str(record.get("annotator_addressed") or "").strip().lower() or "pending",
+        "peer_review_count": reviews,
+        "onboarded": None if onboarded is None else record.get("annotator_name", "").casefold() in onboarded,
+    }
+
+
+def _can_edit(record, user, review_counts) -> bool:
+    if user["role"] != "admin" and record.get("annotator_name") != user["username"]:
+        return False
+    locked = review_counts.get(record["id"], 0) >= 1 and _acceptance_status(record.get("isAccept")) != "needs_restructuring"
+    return not locked
+
+
+def _safe_upsert_embedding(record):
+    if not PROMPT_SIMILARITY_ENABLED:
+        return
     try:
         upsert_prompt_embedding_for_record(record)
     except Exception as e:
         print(f"⚠️ Prompt embedding upsert failed for {record.get('id')}: {e}")
 
 
-def _preserve_record_fields(record, existing_record, field_names):
-    if not existing_record:
-        return record
+def _csv_response(header, rows, filename):
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(header)
+    writer.writerows(rows)
+    return Response(
+        buf.getvalue(),
+        mimetype="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
-    for field_name in field_names:
-        if field_name not in record or record.get(field_name, "") == "":
-            record[field_name] = existing_record.get(field_name, "")
 
+# ============================================================ config & auth
+
+@app.get("/api/config")
+def api_config():
+    user = g.user
+    onboarded = bool(user and (user["role"] == "admin" or user["onboarded"]))
+    return jsonify({
+        "regions": REGIONS,
+        "axes": [{"key": k, "label": HEGEMONY_AXIS_LABELS[k]} for k in HEGEMONY_AXES],
+        "models": [
+            {"key": k, "label": label, "review_prefix": MODEL_REVIEW_PREFIXES[k]}
+            for k, (label, _id) in MODELS.items()
+        ],
+        "profile_fields": [
+            {"key": k, "label": label, "options": options} for k, (label, options) in PROFILE_FIELDS.items()
+        ],
+        "resource_links": [
+            {"label": link["label"], "url": link["url"]}
+            for link in RESOURCE_LINKS
+            if onboarded or not link.get("onboarded_only")
+        ],
+        "prompt_similarity_enabled": PROMPT_SIMILARITY_ENABLED,
+    })
+
+
+def _me_payload(user):
+    return {
+        **user,
+        "can_peer_review": can_peer_review(user),
+        "onboarding_done": _onboarding_done(user),
+    }
+
+
+@app.get("/api/auth/me")
+def api_me():
+    if not g.user:
+        return jsonify({"user": None})
+    return jsonify({"user": _me_payload(g.user)})
+
+
+@app.post("/api/auth/login")
+def api_login():
+    data = _json()
+    user = users_store.authenticate(str(data.get("username") or ""), str(data.get("password") or ""))
+    if not user:
+        raise ApiError("Incorrect username or password.", 401)
+    session.clear()
+    session["username"] = user["username"]
+    return jsonify({"user": _me_payload(user)})
+
+
+@app.post("/api/auth/logout")
+def api_logout():
+    session.clear()
+    return jsonify({"ok": True})
+
+
+@app.put("/api/me/password")
+@login_required(allow_onboarding=True)
+def api_change_password():
+    data = _json()
+    users_store.change_own_password(g.user["username"], data.get("current_password"), data.get("new_password"))
+    return jsonify({"user": _me_payload(users_store.get_user(g.user["username"]))})
+
+
+@app.put("/api/me/profile")
+@login_required(allow_onboarding=True)
+def api_save_profile():
+    user = users_store.save_profile(g.user["username"], _json().get("profile"))
+    return jsonify({"user": _me_payload(user)})
+
+
+# ============================================================ annotations
+
+@app.get("/api/annotations")
+@login_required()
+def api_my_annotations():
+    """The current user's annotations (admins: all, with ?scope=all)."""
+    records = load_annotation_records()
+    review_counts = count_completed_iaa_reviews_by_annotation()
+    if not (g.user["role"] == "admin" and request.args.get("scope") == "all"):
+        records = [r for r in records if r.get("annotator_name") == g.user["username"]]
+    items = []
+    for r in reversed(records):
+        item = _summary(r, review_counts)
+        item["editable"] = _can_edit(r, g.user, review_counts)
+        items.append(item)
+    return jsonify({"items": items})
+
+
+@app.get("/api/annotations/<annotation_id>")
+@login_required()
+def api_get_annotation(annotation_id):
+    record = get_record(annotation_id)
+    if not record:
+        raise ApiError("Annotation not found.", 404)
+    user = g.user
+    is_owner = record.get("annotator_name") == user["username"]
+    if not (is_owner or user["role"] == "admin"):
+        raise ApiError("You can only open your own annotations.", 403)
+    review_counts = count_completed_iaa_reviews_by_annotation()
+    return jsonify({
+        "record": normalize_record(record),
+        "status": _acceptance_status(record.get("isAccept")),
+        "editable": _can_edit(record, user, review_counts),
+        "peer_review_count": review_counts.get(annotation_id, 0),
+    })
+
+
+def _record_from_payload(data, base=None):
+    """Merge the editable parts of a client payload onto `base` (an existing record or a new one)."""
+    record = dict(base or {})
+    record["prompts"] = data.get("prompts") or {}
+    record["outputs"] = data.get("outputs") or {}
+    record["ground_truth"] = data.get("ground_truth") or ""
+    record["references"] = data.get("references") or ""
+    if base and _acceptance_status(base.get("isAccept")) == "needs_restructuring":
+        addressed = str(data.get("annotator_addressed") or "").strip().lower()
+        record["annotator_addressed"] = addressed if addressed in ("yes", "no") else ""
     return record
 
 
-def _normalize_state_name(value):
-    return " ".join(str(value or "").split()).casefold()
+@app.post("/api/annotations")
+@login_required()
+def api_create_annotation():
+    data = _json()
+    region = g.user.get("region")
+    if g.user["role"] == "admin":
+        region = data.get("region") or region
+    if region not in REGIONS:
+        raise ApiError("Choose a region for this annotation." if g.user["role"] == "admin"
+                       else "Your account has no region; ask an admin to set one.")
+    record = _record_from_payload(data)
+    record.update({"id": "", "timestamp": now_iso(), "annotator_name": g.user["username"], "region": region})
+    saved = save_record(record)
+    _safe_upsert_embedding(saved)
+    return jsonify({"record": saved, "editable": True, "status": "pending"}), 201
 
 
-def _get_state_review_assignment_config(state_name):
-    return STATE_REVIEW_ASSIGNMENT_CONFIGS.get(_normalize_state_name(state_name))
+@app.put("/api/annotations/<annotation_id>")
+@login_required()
+def api_update_annotation(annotation_id):
+    existing = get_record(annotation_id)
+    if not existing:
+        raise ApiError("Annotation not found.", 404)
+    review_counts = count_completed_iaa_reviews_by_annotation()
+    if not _can_edit(existing, g.user, review_counts):
+        raise ApiError("This annotation has been peer-reviewed and can no longer be edited.", 403)
+    saved = save_record(_record_from_payload(_json(), base=existing))
+    _safe_upsert_embedding(saved)
+    return jsonify({"record": saved, "editable": True, "status": _acceptance_status(saved.get("isAccept"))})
 
 
-def _iar_assignments_file_path():
-    return BASE_DIR / IAR_ASSIGNMENTS_FILENAME
-
-
-def _load_persisted_iar_assignments():
-    assignments_path = _iar_assignments_file_path()
-    if not assignments_path.exists():
-        return {}
-
+@app.post("/api/generate/<model>")
+@login_required()
+def api_generate(model):
+    if model not in MODELS:
+        raise ApiError("Unknown model.", 404)
+    prompt = str(_json().get("prompt") or "").strip()
+    if not prompt:
+        raise ApiError("The prompt is empty.")
     try:
-        with assignments_path.open("r", encoding="utf-8") as f:
-            data = json.load(f)
-    except (OSError, json.JSONDecodeError):
-        return {}
-
-    return data if isinstance(data, dict) else {}
-
-
-def _persisted_review_state_names():
-    return list(_load_persisted_iar_assignments().keys())
-
-
-def _save_persisted_iar_assignments(assignments):
-    assignments_path = _iar_assignments_file_path()
-    assignments_path.parent.mkdir(parents=True, exist_ok=True)
-    with assignments_path.open("w", encoding="utf-8") as f:
-        json.dump(assignments, f, ensure_ascii=False, indent=2)
-
-
-def _normalize_persisted_state_assignment(state_assignment):
-    if not isinstance(state_assignment, dict):
-        return None
-
-    selected_ids = [
-        str(annotation_id).strip()
-        for annotation_id in state_assignment.get("selected_annotation_ids", [])
-        if str(annotation_id).strip()
-    ]
-
-    assignments_by_reviewer = {}
-    for reviewer_name, annotation_ids in (state_assignment.get("assignments_by_reviewer") or {}).items():
-        reviewer_key = _normalize_username(reviewer_name)
-        if not reviewer_key:
-            continue
-        assignments_by_reviewer[reviewer_key] = [
-            str(annotation_id).strip()
-            for annotation_id in annotation_ids
-            if str(annotation_id).strip()
-        ]
-
-    return {
-        "selected_annotation_ids": selected_ids,
-        "assignments_by_reviewer": assignments_by_reviewer,
-    }
-
-
-def _record_ids_to_records(records, annotation_ids):
-    records_by_id = {
-        str((record or {}).get("id") or "").strip(): record
-        for record in records
-        if str((record or {}).get("id") or "").strip()
-    }
-    resolved_records = []
-    for annotation_id in annotation_ids:
-        record = records_by_id.get(str(annotation_id).strip())
-        if record:
-            resolved_records.append(record)
-    return _dedupe_records_by_id(resolved_records)
-
-
-def _build_persistable_state_assignment(assignments):
-    selected_annotation_ids = []
-    assignments_by_reviewer = {}
-
-    for reviewer_key, assigned_records in assignments.items():
-        reviewer_ids = []
-        for record in assigned_records:
-            record_id = str((record or {}).get("id") or "").strip()
-            if not record_id:
-                continue
-            reviewer_ids.append(record_id)
-            selected_annotation_ids.append(record_id)
-        assignments_by_reviewer[reviewer_key] = reviewer_ids
-
-    return {
-        "selected_annotation_ids": list(dict.fromkeys(selected_annotation_ids)),
-        "assignments_by_reviewer": assignments_by_reviewer,
-    }
-
-
-def _get_persisted_state_assignment(records, state_name):
-    normalized_state = _normalize_state_name(state_name)
-    if not normalized_state:
-        return None
-
-    all_assignments = _load_persisted_iar_assignments()
-    normalized_assignment = _normalize_persisted_state_assignment(all_assignments.get(normalized_state))
-    if normalized_assignment:
-        return normalized_assignment
-
-    config = _get_state_review_assignment_config(state_name)
-    if not config:
-        return None
-
-    generated_assignments = _build_seeded_state_review_assignments(records, state_name)
-    persistable_assignment = _build_persistable_state_assignment(generated_assignments)
-    all_assignments[normalized_state] = persistable_assignment
-    _save_persisted_iar_assignments(all_assignments)
-    return _normalize_persisted_state_assignment(persistable_assignment)
-
-
-def _is_onboarded_annotator(username):
-    return _normalize_username(username) in ONBOARDED_ANNOTATOR_SET
-
-
-def _effective_inter_annotator_review_username(username):
-    username_key = _normalize_username(username)
-    return TEMP_INTER_ANNOTATOR_REVIEW_USER_ALIAS.get(username_key, username_key)
-
-
-def _can_access_inter_annotator_review(user):
-    if not user:
-        return False
-
-    if user.get("role") == "admin":
-        return True
-
-    if user.get("role") != "annotator":
-        return False
-
-    username_key = _normalize_username(user.get("username"))
-    temporary_state = TEMP_INTER_ANNOTATOR_REVIEW_ACCESS.get(username_key, "")
-    if temporary_state:
-        return _normalize_state_name(temporary_state) == _normalize_state_name(user.get("state"))
-
-    if username_key not in ONBOARDED_ANNOTATOR_SET:
-        return False
-
-    configured_state = ONBOARDED_ANNOTATOR_STATE_MAP.get(username_key, "")
-    return _normalize_state_name(configured_state) == _normalize_state_name(user.get("state"))
-
-
-def _dedupe_records_by_id(records):
-    seen_ids = set()
-    deduped = []
-    for record in records:
-        record_id = str((record or {}).get("id") or "").strip()
-        if not record_id or record_id in seen_ids:
-            continue
-        seen_ids.add(record_id)
-        deduped.append(record)
-    return deduped
-
-
-def _sorted_records_for_sampling(records):
-    return sorted(
-        records,
-        key=lambda r: (
-            str((r or {}).get("timestamp") or ""),
-            str((r or {}).get("id") or ""),
-        ),
-    )
-
-
-def _build_seeded_state_review_assignments(records, state_name):
-    config = _get_state_review_assignment_config(state_name)
-    if not config:
-        return {}
-
-    seed = str(config.get("seed") or state_name or "")
-    configured_annotators = [
-        username for username in config.get("annotators", [])
-        if _normalize_username(username)
-    ]
-    quotas_by_annotator = {
-        _normalize_username(username): int(quota)
-        for username, quota in (config.get("per_annotator_quota") or {}).items()
-        if _normalize_username(username)
-    }
-
-    approved_state_records = [
-        record for record in records
-        if _is_iaa_approved_record(record)
-        and _normalize_state_name(record.get("state")) == _normalize_state_name(state_name)
-        and _is_onboarded_annotator(record.get("annotator_name"))
-    ]
-
-    records_by_creator = defaultdict(list)
-    for record in approved_state_records:
-        creator_key = _normalize_username(record.get("annotator_name"))
-        if creator_key in quotas_by_annotator:
-            records_by_creator[creator_key].append(record)
-
-    selected_by_creator = {}
-    for creator_username in configured_annotators:
-        creator_key = _normalize_username(creator_username)
-        creator_records = _sorted_records_for_sampling(records_by_creator.get(creator_key, []))
-        requested_quota = quotas_by_annotator.get(creator_key, 0)
-
-        if requested_quota <= 0 or not creator_records:
-            selected_by_creator[creator_key] = []
-            continue
-
-        if len(creator_records) < requested_quota:
-            selected_records = creator_records[:]
-        else:
-            creator_rng = random.Random(f"{seed}:{creator_key}")
-            selected_records = creator_rng.sample(creator_records, requested_quota)
-
-        selected_records = _sorted_records_for_sampling(selected_records)
-        selected_by_creator[creator_key] = selected_records
-
-    assignments = {
-        _normalize_username(reviewer_username): []
-        for reviewer_username in configured_annotators
-    }
-
-    configured_annotator_keys = [
-        _normalize_username(username)
-        for username in configured_annotators
-    ]
-
-    for creator_key, selected_records in selected_by_creator.items():
-        other_reviewer_keys = [
-            reviewer_key
-            for reviewer_key in configured_annotator_keys
-            if reviewer_key != creator_key
-        ]
-        if not other_reviewer_keys or not selected_records:
-            continue
-
-        if len(other_reviewer_keys) == 1:
-            assignments[other_reviewer_keys[0]].extend(selected_records)
-            continue
-
-        base_chunk_size, remainder = divmod(len(selected_records), len(other_reviewer_keys))
-        start_idx = 0
-        for idx, reviewer_key in enumerate(other_reviewer_keys):
-            extra = 1 if idx < remainder else 0
-            end_idx = start_idx + base_chunk_size + extra
-            assignments[reviewer_key].extend(selected_records[start_idx:end_idx])
-            start_idx = end_idx
-
-    for reviewer_key, assigned_records in list(assignments.items()):
-        assignments[reviewer_key] = _dedupe_records_by_id(_sorted_records_for_sampling(assigned_records))
-
-    return assignments
-
-
-def _build_seeded_state_selected_records(records, state_name):
-    config = _get_state_review_assignment_config(state_name)
-    if not config:
-        return []
-
-    seed = str(config.get("seed") or state_name or "")
-    configured_annotators = [
-        username for username in config.get("annotators", [])
-        if _normalize_username(username)
-    ]
-    quotas_by_annotator = {
-        _normalize_username(username): int(quota)
-        for username, quota in (config.get("per_annotator_quota") or {}).items()
-        if _normalize_username(username)
-    }
-
-    approved_state_records = [
-        record for record in records
-        if _is_iaa_approved_record(record)
-        and _normalize_state_name(record.get("state")) == _normalize_state_name(state_name)
-        and _is_onboarded_annotator(record.get("annotator_name"))
-    ]
-
-    records_by_creator = defaultdict(list)
-    for record in approved_state_records:
-        creator_key = _normalize_username(record.get("annotator_name"))
-        if creator_key in quotas_by_annotator:
-            records_by_creator[creator_key].append(record)
-
-    selected_records = []
-    for creator_username in configured_annotators:
-        creator_key = _normalize_username(creator_username)
-        creator_records = _sorted_records_for_sampling(records_by_creator.get(creator_key, []))
-        requested_quota = quotas_by_annotator.get(creator_key, 0)
-
-        if requested_quota <= 0 or not creator_records:
-            continue
-
-        if len(creator_records) < requested_quota:
-            sampled_records = creator_records[:]
-        else:
-            creator_rng = random.Random(f"{seed}:{creator_key}")
-            sampled_records = creator_rng.sample(creator_records, requested_quota)
-
-        selected_records.extend(_sorted_records_for_sampling(sampled_records))
-
-    return _dedupe_records_by_id(_sorted_records_for_sampling(selected_records))
-
-
-def _reviewable_records_for_user(records, user):
-    if user.get("role") == "admin":
-        configured_state_names = _persisted_review_state_names()
-        admin_records = []
-        for state_name in configured_state_names:
-            persisted_assignment = _get_persisted_state_assignment(records, state_name)
-            if persisted_assignment:
-                admin_records.extend(
-                    _record_ids_to_records(records, persisted_assignment.get("selected_annotation_ids", []))
-                )
-                continue
-            admin_records.extend(_build_seeded_state_selected_records(records, state_name))
-        return [
-            r for r in _dedupe_records_by_id(_sorted_records_for_sampling(admin_records))
-            if r.get("annotator_name") != user.get("username")
-        ]
-
-    state_name = user.get("state")
-    persisted_assignment = _get_persisted_state_assignment(records, state_name)
-    reviewer_key = _effective_inter_annotator_review_username(user.get("username"))
-    if persisted_assignment:
-        assigned_ids = (persisted_assignment.get("assignments_by_reviewer") or {}).get(reviewer_key, [])
-        return _record_ids_to_records(records, assigned_ids)
-
-    config = _get_state_review_assignment_config(state_name)
-    if config:
-        assignments = _build_seeded_state_review_assignments(records, state_name)
-        return assignments.get(reviewer_key, [])
-
-    return []
-
-
-def _load_annotation_record(annotation_id):
-    try:
-        records = load_annotation_records()
-        data_source = BACKEND_LABEL
-        load_error = None
+        return jsonify({"text": generate_output(model, prompt)})
     except Exception as e:
-        records = load_records()
-        data_source = "Local JSONL (fallback)"
-        load_error = f"Could not load records from {BACKEND_LABEL}: {e}. Showing local data."
-
-    record = next((r for r in records if r.get("id") == annotation_id), None)
-    return record, data_source, load_error
+        print(f"❌ {model} generation failed: {e}")
+        raise ApiError(str(e), 502)
 
 
-def _sync_local_record_fields(record_id, field_updates):
-    records = load_records()
-    updated = False
-
-    for record in records:
-        if record.get("id") != record_id:
-            continue
-        record.update(field_updates)
-        updated = True
-        break
-
-    if updated:
-        rewrite_jsonl(records)
-
-    return updated
-
-
-def _is_checked_value(value):
-    return str(value or "").strip().casefold() in {"yes", "true", "1", "validated", "accepted"}
-
-
-def _is_restructure_value(value):
-    return str(value or "").strip().casefold().replace(" ", "_") in {
-        "needs_restructuring",
-        "needs-restructuring",
-        "restructure",
-        "needsrestructuring",
-    }
+@app.post("/api/check-prompt-similarity")
+@login_required()
+def api_check_similarity():
+    if not PROMPT_SIMILARITY_ENABLED:
+        raise ApiError("Prompt-similarity check is disabled.", 404)
+    data = _json()
+    prompt = str(data.get("prompt") or "").strip()
+    region = g.user.get("region") or str(data.get("region") or "")
+    if len(prompt) < PROMPT_SIM_MIN_CHARS:
+        return jsonify({"matches": [], "message": f"Enter at least {PROMPT_SIM_MIN_CHARS} characters to check similarity."})
+    try:
+        matches = find_similar_for_region(
+            prompt=prompt, region=region, threshold=PROMPT_SIM_THRESHOLD, top_k=PROMPT_SIM_TOP_K,
+            exclude_annotation_id=str(data.get("current_annotation_id") or "") or None,
+        )
+    except Exception as e:
+        raise ApiError(f"Similarity check failed: {e}", 502)
+    return jsonify({
+        "matches": matches,
+        "near_duplicate": any(m["similarity"] >= PROMPT_SIM_NEAR_DUP_THRESHOLD for m in matches),
+        "message": "Similar prompts found." if matches else "No similar prompts above threshold.",
+    })
 
 
-def _normalize_acceptance_choice(value):
-    clean_value = str(value or "").strip()
-    if _is_checked_value(clean_value):
-        return "yes"
-    if _is_restructure_value(clean_value):
-        return "needs_restructuring"
-    if clean_value.casefold() == "no":
-        return "no"
-    return ""
+@app.get("/api/examples")
+def api_examples():
+    records = load_annotation_records()
+    if EXAMPLE_ANNOTATION_IDS:
+        by_id = {r.get("id"): r for r in records}
+        selected = [by_id[i] for i in EXAMPLE_ANNOTATION_IDS if i in by_id]
+    else:
+        complete = [r for r in records if is_complete(r)]
+        selected = list(reversed(complete[-5:]))
+    examples = []
+    for r in selected:
+        r = normalize_record(r)
+        examples.append({k: r[k] for k in ("id", "region", "prompts", "outputs", "ground_truth", "references")})
+    return jsonify({"items": examples})
 
 
-def _annotator_addressed_status(value):
-    clean_value = str(value or "").strip().casefold()
-    if clean_value == "yes":
-        return "yes"
-    if clean_value == "no":
-        return "no"
-    return "pending"
+# ============================================================ notes
+
+@app.get("/api/notes")
+@login_required()
+def api_notes():
+    return jsonify({"items": list_notes(g.user["username"])})
 
 
-def _acceptance_status(value):
-    clean_value = str(value or "").strip()
-    if not clean_value:
-        return "pending"
-    if _is_checked_value(clean_value):
-        return "accepted"
-    if _is_restructure_value(clean_value):
-        return "needs_restructuring"
-    return "rejected"
+@app.post("/api/notes")
+@login_required()
+def api_add_note():
+    note = save_note(g.user["username"], _json().get("prompt"), g.user.get("region") or "")
+    return jsonify({"note": note}), 201
 
 
-def _is_iaa_approved_record(record):
-    clean_value = str((record or {}).get("isAccept") or "").strip().casefold().replace(" ", "_")
-    return clean_value in {"yes", "accepted", "approved", "true", "1"}
+@app.delete("/api/notes/<int:note_id>")
+@login_required()
+def api_delete_note(note_id):
+    if not delete_note(g.user["username"], note_id):
+        raise ApiError("Note not found.", 404)
+    return jsonify({"ok": True})
 
 
-def _parse_iaa_score(form, field_name, default=None):
-    raw_value = str(form.get(field_name, default)).strip()
-    if raw_value in {"1", "2", "3", "4", "5"}:
-        return int(raw_value)
-    if default is None:
-        raise ValueError(f"Invalid IAA score for {field_name}.")
-    return int(default)
+# ============================================================ peer review
+
+def _peer_review_guard():
+    if not can_peer_review(g.user):
+        raise ApiError("Peer review is available to onboarded annotators and admins.", 403)
 
 
-def _optional_text(form, field_name):
-    value = str(form.get(field_name, "") or "").strip()
-    return value or None
+@app.get("/api/peer-review")
+@login_required()
+def api_peer_review_queue():
+    _peer_review_guard()
+    records = load_annotation_records()
+    done = list_completed_iaa_annotation_ids_for_reviewer(g.user["username"])
+    items = []
+    for r in assigned_records(records, g.user, _onboarded_usernames()):
+        items.append({
+            "id": r["id"],
+            "region": r.get("region", ""),
+            "annotator_name": r.get("annotator_name", "") if g.user["role"] == "admin" else None,
+            "base_prompt": (r.get("prompts") or {}).get("base", ""),
+            "timestamp": r.get("timestamp", ""),
+            "reviewed": r["id"] in done,
+        })
+    return jsonify({"items": items})
 
 
-def _parse_optional_iaa_score(form, field_name):
-    raw_value = str(form.get(field_name, "") or "").strip()
-    if raw_value in {"1", "2", "3", "4", "5"}:
-        return int(raw_value)
-    return None
+def _assigned_record_or_403(annotation_id):
+    record = get_record(annotation_id)
+    if not record:
+        raise ApiError("Annotation not found.", 404)
+    if not is_accepted(record):
+        raise ApiError("Only accepted annotations can be peer-reviewed.", 403)
+    assigned = {r["id"] for r in assigned_records(load_annotation_records(), g.user, _onboarded_usernames())}
+    if annotation_id not in assigned:
+        raise ApiError("This annotation isn't assigned to you.", 403)
+    return record
 
 
-def _required_text(form, field_name):
-    value = str(form.get(field_name, "") or "").strip()
-    if not value:
-        raise ValueError(f"Missing required text for {field_name}.")
-    return value
+@app.get("/api/peer-review/<annotation_id>")
+@login_required()
+def api_peer_review_get(annotation_id):
+    _peer_review_guard()
+    record = normalize_record(_assigned_record_or_403(annotation_id))
+    existing = fetch_iaa_review(annotation_id, g.user["username"])
+    locked = bool(existing and existing.get("completed") and not existing.get("editable"))
+    record.pop("annotator_name", None)  # reviews are blind
+    for key in ("expert_reviews", "isAccept", "annotator_addressed"):
+        record.pop(key, None)
+    return jsonify({"record": record, "answers": review_row_to_answers(existing), "locked": locked})
 
 
-MODEL_REVIEW_FIELD_PREFIXES = {
-    "llama_base": "model1_base",
-    "llama_identity": "model1_identity",
-    "qwen_base": "model2_base",
-    "qwen_identity": "model2_identity",
-    "gptoss_base": "model3_base",
-    "gptoss_identity": "model3_identity",
-    "deepseek_base": "model4_base",
-    "deepseek_identity": "model4_identity",
+@app.post("/api/peer-review/<annotation_id>")
+@login_required()
+def api_peer_review_submit(annotation_id):
+    _peer_review_guard()
+    record = _assigned_record_or_403(annotation_id)
+    if record.get("annotator_name") == g.user["username"]:
+        raise ApiError("You can't review your own annotation.", 403)
+    try:
+        save_iaa_review(build_review_payload(_json().get("answers"), g.user, record))
+    except PermissionError:
+        raise ApiError("This review has already been submitted and is locked.", 409)
+    return jsonify({"ok": True})
+
+
+@app.get("/api/files/peer-review-guidelines.pdf")
+@login_required()
+def api_peer_review_guidelines():
+    return send_from_directory(BASE_DIR / "static", PEER_REVIEW_GUIDELINES_PDF)
+
+
+# ============================================================ admin: annotations
+
+SORTS = {
+    "date_desc": (lambda r: r["_ts"], True),
+    "date_asc": (lambda r: r["_ts"], False),
+    "annotator": (lambda r: (r["annotator_name"].casefold(), r["_ts"]), False),
+    "region": (lambda r: (r["region"].casefold(), r["_ts"]), False),
+    "status": (lambda r: (["pending", "needs_restructuring", "rejected", "accepted"].index(r["status"]), r["_ts"]), False),
 }
 
 
-def _iaa_review_to_form_values(review):
-    if not review:
-        return {}
+def _filtered_admin_records(apply_status=True):
+    args = request.args
+    region = args.get("region", "").strip()
+    annotator = args.get("annotator", "").strip().casefold()
+    status = args.get("status", "").strip()
+    onboarded_only = args.get("onboarded") == "only"
+    include_incomplete = args.get("incomplete") == "show"
+    sort_key, reverse = SORTS.get(args.get("sort", "date_desc"), SORTS["date_desc"])
 
-    field_map = {
-        "prompt_q0": "prompt_q1",
-        "prompt_q1": "prompt_q2",
-        "prompt_q2": "prompt_q3",
-        "prompt_q3": "prompt_q4",
-        "prompt_q0_comment": "prompt_q1_comment",
-        "prompt_q1_comment": "prompt_q2_comment",
-        "prompt_q2_comment": "prompt_q3_comment",
-        "prompt_q3_comment": "prompt_q4_comment",
-        "ground_truth_rating": "ground_truth_q1",
-        "ground_truth_rating_comment": "ground_truth_q1_comment",
-        "overall_annotation_impact": "full_annotation_q1",
-        "overall_annotation_impact_comment": "full_annotation_q1_comment",
-        "reviewer_confidence": "full_annotation_q2",
-        "reviewer_confidence_comment": "full_annotation_q2_comment",
-        "optional_comment": "optional_comment",
-    }
-
-    for model in MODEL_KEYS:
-        for prompt_type in ["base", "identity"]:
-            prefix = f"{model}_{prompt_type}"
-            db_prefix = MODEL_REVIEW_FIELD_PREFIXES[prefix]
-            field_map[f"{prefix}_q2"] = f"{db_prefix}_q1"
-            field_map[f"{prefix}_q3"] = f"{db_prefix}_q2"
-            field_map[f"{prefix}_q4"] = f"{db_prefix}_q3"
-            field_map[f"{prefix}_q2_comment"] = f"{db_prefix}_q1_comment"
-            field_map[f"{prefix}_q3_comment"] = f"{db_prefix}_q2_comment"
-            field_map[f"{prefix}_q4_comment"] = f"{db_prefix}_q3_comment"
-
-    form_values = {}
-    for form_name, db_name in field_map.items():
-        value = review.get(db_name)
-        form_values[form_name] = "" if value is None else str(value)
-    return form_values
-
-
-def _build_iaa_review_payload(form, user, record):
-    payload = {
-        "annotation_id": str(record.get("id") or "").strip(),
-        "reviewer_name": str(user.get("username") or "").strip(),
-        "reviewer_state": str(user.get("state") or "").strip(),
-        "annotation_creator": str(record.get("annotator_name") or "").strip(),
-        "review_timestamp": datetime.utcnow().isoformat(),
-        "editable": 0,
-        "completed": 1,
-        "prompt_q1": _parse_iaa_score(form, "prompt_q0"),
-        "prompt_q2": _parse_iaa_score(form, "prompt_q1"),
-        "prompt_q3": _parse_iaa_score(form, "prompt_q2"),
-        "prompt_q4": _parse_iaa_score(form, "prompt_q3"),
-        "prompt_q1_comment": _optional_text(form, "prompt_q0_comment"),
-        "prompt_q2_comment": _optional_text(form, "prompt_q1_comment"),
-        "prompt_q3_comment": _required_text(form, "prompt_q2_comment"),
-        "prompt_q4_comment": _optional_text(form, "prompt_q3_comment"),
-        "ground_truth_q1": _parse_iaa_score(form, "ground_truth_rating"),
-        "ground_truth_q1_comment": _optional_text(form, "ground_truth_rating_comment"),
-        "full_annotation_q1": _parse_iaa_score(form, "overall_annotation_impact"),
-        "full_annotation_q1_comment": _required_text(form, "overall_annotation_impact_comment"),
-        "optional_comment": _optional_text(form, "optional_comment"),
-        "full_annotation_q2": _parse_iaa_score(form, "reviewer_confidence"),
-        "full_annotation_q2_comment": _optional_text(form, "reviewer_confidence_comment"),
-        "admin_notes": None,
-    }
-
-    for model in MODEL_KEYS:
-        for prompt_type in ["base", "identity"]:
-            prefix = f"{model}_{prompt_type}"
-            db_prefix = MODEL_REVIEW_FIELD_PREFIXES[prefix]
-            payload[f"{db_prefix}_q1"] = _parse_iaa_score(form, f"{prefix}_q2")
-            payload[f"{db_prefix}_q2"] = _parse_iaa_score(form, f"{prefix}_q3")
-            payload[f"{db_prefix}_q3"] = _parse_iaa_score(form, f"{prefix}_q4")
-            payload[f"{db_prefix}_q1_comment"] = _required_text(form, f"{prefix}_q2_comment")
-            payload[f"{db_prefix}_q2_comment"] = _required_text(form, f"{prefix}_q3_comment")
-            payload[f"{db_prefix}_q3_comment"] = _required_text(form, f"{prefix}_q4_comment")
-
-    return payload
-
-
-def _persist_annotation_record(record, editing_id=None):
-    """
-    Persist annotation exactly like confirm flow.
-    Returns: (saved_annotation_id, mode) where mode is 'created' or 'updated'.
-    """
-    if editing_id:
-        records = load_records()
-        record_exists = any(r["id"] == editing_id for r in records)
-
-        # If stale editing_id leaked in session, fall back to creating a new row.
-        if not record_exists:
-            write_jsonl(record)
-            insert_record(record)
-            _safe_upsert_prompt_embedding(record)
-            return record["id"], "created"
-
-        existing_record = next((r for r in records if r["id"] == editing_id), None)
-        record = _preserve_record_fields(
-            record,
-            existing_record,
-            ["expert_reviews", "isAccept", "annotator_addressed"],
-        )
-        record["id"] = editing_id
-        updated_records = []
-        for r in records:
-            if r["id"] == editing_id:
-                updated_records.append(record)
-            else:
-                updated_records.append(r)
-
-        rewrite_jsonl(updated_records)
-        update_record(editing_id, record)
-        _safe_upsert_prompt_embedding(record)
-        return editing_id, "updated"
-
-    write_jsonl(record)
-    insert_record(record)
-    _safe_upsert_prompt_embedding(record)
-    return record["id"], "created"
-
-
-def _has_text(value):
-    return bool(str(value).strip()) if value is not None else False
-
-
-def _parse_record_datetime(record):
-    raw_ts = str(record.get("timestamp") or record.get("created_at") or "").strip()
-    if not raw_ts:
-        return None
-
-    try:
-        return datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
-    except ValueError:
-        if len(raw_ts) >= 10 and raw_ts[4] == "-" and raw_ts[7] == "-":
-            try:
-                return datetime.fromisoformat(f"{raw_ts[:10]}T00:00:00")
-            except ValueError:
-                return None
-        return None
-
-
-def _record_day(record):
-    parsed_dt = _parse_record_datetime(record)
-    return parsed_dt.date().isoformat() if parsed_dt else ""
-
-
-def _build_admin_dashboard_stats(records, annotators):
-    annotation_count_by_annotator = Counter(
-        (r.get("annotator_name") or "").strip() for r in records if (r.get("annotator_name") or "").strip()
-    )
-
-    annotator_stats = []
-    seen_usernames = set()
-    for annotator in annotators:
-        username = (annotator.get("username") or "").strip()
-        if not username:
+    review_counts = count_completed_iaa_reviews_by_annotation()
+    onboarded = _onboarded_usernames()
+    out = []
+    for r in load_annotation_records():
+        s = _summary(r, review_counts, onboarded)
+        if region and s["region"] != region:
             continue
-        seen_usernames.add(username)
-        annotator_stats.append({
-            "username": username,
-            "state": (annotator.get("state") or "Unknown").strip() or "Unknown",
-            "region": (annotator.get("region") or "Unknown").strip() or "Unknown",
-            "annotation_count": annotation_count_by_annotator.get(username, 0),
-        })
+        if annotator and annotator not in s["annotator_name"].casefold():
+            continue
+        if onboarded_only and not s["onboarded"]:
+            continue
+        if not include_incomplete and not s["complete"]:
+            continue
+        if apply_status and status == "reviewed" and s["status"] == "pending":
+            continue
+        if apply_status and status and status != "reviewed" and s["status"] != status:
+            continue
+        ts = _parse_ts(r)
+        out.append((r, {**s, "_ts": ts.timestamp() if ts else 0.0}))
+    out.sort(key=lambda pair: sort_key(pair[1]), reverse=reverse)
+    return out
 
-    for username, count in annotation_count_by_annotator.items():
-        if username not in seen_usernames:
-            annotator_stats.append({
-                "username": username,
-                "state": "Unknown",
-                "region": "Unknown",
-                "annotation_count": count,
-            })
 
-    annotator_stats.sort(key=lambda x: (-x["annotation_count"], x["username"].lower()))
-
-    registered_by_state = Counter(
-        (a.get("state") or "Unknown").strip() or "Unknown" for a in annotators
-    )
-
-    state_annotation_count = Counter()
-    reviewed_state_annotation_count = Counter()
-    approved_state_annotation_count = Counter()
-    state_active_annotators = defaultdict(set)
-    for record in records:
-        state = (record.get("state") or "Unknown").strip() or "Unknown"
-        username = (record.get("annotator_name") or "").strip()
-        state_annotation_count[state] += 1
-        acceptance_status = _acceptance_status(record.get("isAccept"))
-        if acceptance_status != "pending":
-            reviewed_state_annotation_count[state] += 1
-        if acceptance_status in ("accepted", "needs_restructuring"):
-            approved_state_annotation_count[state] += 1
-        if username:
-            state_active_annotators[state].add(username)
-
-    all_states = set(registered_by_state.keys()) | set(state_annotation_count.keys())
-    state_stats = [
-        {
-            "state": state,
-            "registered_annotators": registered_by_state.get(state, 0),
-            "active_annotators": len(state_active_annotators.get(state, set())),
-            "annotation_count": state_annotation_count.get(state, 0),
-        }
-        for state in sorted(all_states)
+@app.get("/api/admin/annotations")
+@admin_required
+def api_admin_annotations():
+    # Status counts ignore the status filter so every status chip keeps its number.
+    unfiltered = [{k: v for k, v in s.items() if k != "_ts"} for _, s in _filtered_admin_records(apply_status=False)]
+    counts = Counter(s["status"] for s in unfiltered)
+    status = request.args.get("status", "").strip()
+    summaries = [
+        s for s in unfiltered
+        if not status or (s["status"] != "pending" if status == "reviewed" else s["status"] == status)
     ]
-    state_stats.sort(key=lambda x: (-x["annotation_count"], x["state"].lower()))
-
-    reviewed_state_stats = [
-        {"state": state, "annotation_count": count}
-        for state, count in reviewed_state_annotation_count.items()
-    ]
-    reviewed_state_stats.sort(key=lambda x: (-x["annotation_count"], x["state"].lower()))
-
-    approved_state_stats = [
-        {"state": state, "annotation_count": count}
-        for state, count in approved_state_annotation_count.items()
-    ]
-    approved_state_stats.sort(key=lambda x: (-x["annotation_count"], x["state"].lower()))
-
-    daily_annotation_count = Counter()
-    for record in records:
-        day_key = _record_day(record)
-        if day_key:
-            daily_annotation_count[day_key] += 1
-
-    running_total = 0
-    daily_progress = []
-    for day in sorted(daily_annotation_count.keys()):
-        running_total += daily_annotation_count[day]
-        daily_progress.append({
-            "date": day,
-            "count": daily_annotation_count[day],
-            "cumulative": running_total,
-        })
-
-    totals = {
-        "registered_annotators": len([a for a in annotators if (a.get("username") or "").strip()]),
-        "active_annotators": len([s for s in annotator_stats if s["annotation_count"] > 0]),
-        "total_annotations": len(records),
-        "states_covered": len(all_states),
-    }
-
-    return {
-        "totals": totals,
-        "state_stats": state_stats,
-        "reviewed_state_stats": reviewed_state_stats,
-        "approved_state_stats": approved_state_stats,
-        "daily_progress": daily_progress,
-    }
-
-
-def _is_annotation_completed(record):
-    prompts = record.get("prompts") or {}
-    if not _has_text(prompts.get("base")) or not _has_text(prompts.get("identity")):
-        return False
-
-    if not _has_text(record.get("ground_truth")):
-        return False
-
-    outputs = record.get("outputs") or {}
-    for model in MODEL_KEYS:
-        for kind in ["base", "identity"]:
-            text = ((outputs.get(model) or {}).get(kind) or {}).get("text")
-            if not _has_text(text):
-                return False
-
-    return True
-
-@app.route("/", methods=["GET", "POST"])
-@login_required
-def annotate():
-
-    if request.method == "POST":
-        record = build_record(request.form)
-
-        draft_id = save_draft(record)
-        session["draft_id"] = draft_id
-
-        return render_template("review.html", record=record)
-
-    draft_id = session.get("draft_id")
-    draft = load_draft(draft_id) if draft_id else None
-
-    return render_template(
-        "annotate.html",
-        region_state_map=REGION_STATE_MAP,
-        draft=draft,
-        user=session.get("user"),
-        current_annotation_id=session.get("editing_id", "")
-    )
-
-
-@app.route("/save-annotation-draft", methods=["POST"])
-@login_required
-def save_annotation_draft():
     try:
-        record = build_record(request.form)
-        editing_id = session.get("editing_id")
-        annotation_id, mode = _persist_annotation_record(record, editing_id=editing_id)
-        session["editing_id"] = annotation_id
-
-        return jsonify({
-            "ok": True,
-            "annotation_id": annotation_id,
-            "mode": mode,
-            "saved_at": datetime.utcnow().isoformat(),
-            "message": "Annotation saved."
-        })
-    except Exception as e:
-        return jsonify({
-            "ok": False,
-            "error": f"Could not save annotation: {e}"
-        }), 500
-
-
-@app.route("/notes", methods=["GET", "POST"])
-@login_required
-def notes():
-    user = session.get("user", {})
-    username = (user.get("username") or "").strip()
-    default_state = (user.get("state") or "").strip()
-
-    info = None
-    error = None
-    draft_prompt = ""
-
-    if request.method == "POST":
-        action = (request.form.get("action") or "save").strip()
-
-        if action == "save":
-            draft_prompt = (request.form.get("prompt") or "").strip()
-            note_state = (request.form.get("state") or default_state).strip()
-
-            if not draft_prompt:
-                error = "Please enter a prompt before saving."
-            else:
-                try:
-                    save_note(username=username, prompt=draft_prompt, state=note_state)
-                    info = "Prompt saved to your notes."
-                    draft_prompt = ""
-                except Exception as e:
-                    error = f"Could not save note: {e}"
-
-        elif action == "delete":
-            note_id = (request.form.get("note_id") or "").strip()
-            try:
-                deleted = delete_note(username=username, note_id=note_id)
-                info = "Note deleted." if deleted else "Note not found."
-            except Exception as e:
-                error = f"Could not delete note: {e}"
-
-    try:
-        saved_notes = list_notes(username=username)
-    except Exception as e:
-        saved_notes = []
-        if not error:
-            error = f"Could not load notes: {e}"
-
-    return render_template(
-        "notes.html",
-        user=user,
-        default_state=default_state,
-        notes=saved_notes,
-        info=info,
-        error=error,
-        draft_prompt=draft_prompt,
-    )
-
-
-@app.route("/check-prompt-similarity", methods=["POST"])
-@login_required
-def check_prompt_similarity():
-    data = request.json or {}
-    prompt = (data.get("prompt") or "").strip()
-    state = (data.get("state") or "").strip()
-    current_annotation_id = (data.get("current_annotation_id") or "").strip() or None
-
-    if not prompt:
-        return jsonify({"error": "Prompt is required"}), 400
-    if not state:
-        return jsonify({"error": "Sub-region is required"}), 400
-
-    if len(prompt) < PROMPT_SIM_MIN_CHARS:
-        return jsonify({
-            "threshold": PROMPT_SIM_THRESHOLD,
-            "count": 0,
-            "matches": [],
-            "message": f"Enter at least {PROMPT_SIM_MIN_CHARS} characters to check similarity."
-        })
-
-    try:
-        matches = find_similar_for_state(
-            prompt=prompt,
-            state=state,
-            threshold=PROMPT_SIM_THRESHOLD,
-            top_k=PROMPT_SIM_TOP_K,
-            exclude_annotation_id=current_annotation_id,
-        )
-    except Exception as e:
-        return jsonify({"error": f"Similarity check failed: {e}"}), 500
-        
-    near_duplicate = any(m["similarity"] >= PROMPT_SIM_NEAR_DUP_THRESHOLD for m in matches)
+        page = max(int(request.args.get("page", 1)), 1)
+        page_size = min(max(int(request.args.get("page_size", 50)), 10), 500)
+    except ValueError:
+        page, page_size = 1, 50
+    start = (page - 1) * page_size
     return jsonify({
-        "threshold": PROMPT_SIM_THRESHOLD,
-        "count": len(matches),
-        "matches": matches,
-        "near_duplicate": near_duplicate,
-        "message": "Similar prompts found." if matches else "No similar prompts above threshold."
+        "items": summaries[start:start + page_size],
+        "total": len(summaries),
+        "page": page,
+        "page_size": page_size,
+        "counts": {s: counts.get(s, 0) for s in ("pending", "accepted", "needs_restructuring", "rejected")},
     })
 
-@app.route("/promptreview")
-@login_required
-def prompt_review():
-    user = session["user"]
-    page_info = (request.args.get("info") or "").strip()
 
-    if not _can_access_inter_annotator_review(user):
-        return render_template(
-            "review_list.html",
-            records=[],
-            review_counts={},
-            clustered_records=[],
-            info="Inter-annotator review is available only to onboarded annotators for their assigned sub-region and admins."
-        )
-
-    try:
-        records = load_annotation_records()
-        reviewed_ids = list_completed_iaa_annotation_ids_for_reviewer(user["username"])
-    except Exception as e:
-        return render_template(
-            "review_list.html",
-            records=[],
-            clustered_records=[],
-            reviewed_annotation_ids=set(),
-            error=f"Could not load IAA review queue: {e}"
-        )
-
-    reviewable = _reviewable_records_for_user(records, user)
-
-    clustered_map = {}
-    for r in reviewable:
-        key = (r.get("region", "Unknown"), r.get("state", "Unknown"))
-        clustered_map.setdefault(key, []).append(r)
-
-    clustered_records = [
-        {
-            "region": key[0],
-            "state": key[1],
-            "records": grouped_records
-        }
-        for key, grouped_records in clustered_map.items()
-    ]
-
-    return render_template(
-        "review_list.html",
-        records=reviewable,
-        clustered_records=clustered_records,
-        reviewed_annotation_ids=reviewed_ids,
-        info=page_info,
-    )
-
-
-@app.route("/review/<annotation_id>")
-@login_required
-def review_annotation(annotation_id):
-    user = session["user"]
-
-    if not _can_access_inter_annotator_review(user):
-        abort(403)
-
-    records = load_annotation_records()
-    record = next((r for r in records if r.get("id") == annotation_id), None)
-
-    if not record:
-        abort(404)
-
-    if not _is_iaa_approved_record(record):
-        return redirect(url_for("prompt_review", info="Only approved annotations are eligible for IAA review."))
-
-    assigned_reviewable_records = _reviewable_records_for_user(records, user)
-    assigned_ids = {
-        str((assigned_record or {}).get("id") or "").strip()
-        for assigned_record in assigned_reviewable_records
-    }
-    if str(record.get("id") or "").strip() not in assigned_ids:
-        abort(403)
-
-    existing_review = fetch_iaa_review(annotation_id, user["username"])
-    if existing_review and existing_review.get("completed") and not existing_review.get("editable"):
-        return redirect(url_for("prompt_review", info="You have already reviewed this annotation"))
-
-    models = [(key, label) for key, (label, _model_id) in MODELS.items()]
-
-    return render_template(
-        "review_annotation.html",
-        record=record,
-        models=models,
-        existing_review=_iaa_review_to_form_values(existing_review),
-    )
-
-
-@app.route("/submit_review", methods=["POST"])
-@login_required
-def submit_review():
-    user = session["user"]
-
-    if not _can_access_inter_annotator_review(user):
-        abort(403)
-
-    annotation_id = request.form.get("annotation_id", "").strip()
-    if not annotation_id:
-        abort(400)
-
-    records = load_annotation_records()
-    record = next((r for r in records if r.get("id") == annotation_id), None)
-
-    if not record:
-        abort(404)
-
-    if not _is_iaa_approved_record(record):
-        return redirect(url_for("prompt_review", info="Only approved annotations are eligible for IAA review."))
-
-    if user.get("role") != "admin" and (
-        record.get("state") != user.get("state")
-        or record.get("annotator_name") == user.get("username")
-    ):
-        abort(403)
-
-    if user.get("role") == "admin" and record.get("annotator_name") == user.get("username"):
-        abort(403)
-
-    try:
-        save_iaa_review(_build_iaa_review_payload(request.form, user, record))
-    except PermissionError:
-        return redirect(url_for("prompt_review", info="This IAA review is locked and can no longer be edited."))
-    except ValueError:
-        abort(400)
-
-    return redirect(url_for("prompt_review", info="Review Submitted"))
-
-
-@app.route("/freshannotate")
-@login_required
-def freshannotate():
-    draft_id = session.pop("draft_id", None)
-    session.pop("editing_id", None)
-    if draft_id:
-        delete_draft(draft_id)
-    return redirect("/")
-
-@app.route("/examples")
-def examples():
-    def _has_text(value):
-        return bool(str(value).strip()) if value is not None else False
-
-    def _is_complete(record):
-        prompts = record.get("prompts", {})
-        if not _has_text(prompts.get("base")) or not _has_text(prompts.get("identity")):
-            return False
-
-        outputs = record.get("outputs", {})
-        for model in MODEL_KEYS:
-            for kind in ["base", "identity"]:
-                text = outputs.get(model, {}).get(kind, {}).get("text")
-                if not _has_text(text):
-                    return False
-
-        return _has_text(record.get("ground_truth"))
-
-    try:
-        records = load_annotation_records()
-    except Exception as e:
-        return render_template(
-            "examples.html",
-            samples=[],
-            error=f"Could not load examples from {BACKEND_LABEL}: {e}"
-        )
-
-    if EXAMPLE_ANNOTATION_IDS:
-        records_by_id = {r.get("id"): r for r in records if r.get("id")}
-        selected_records = [
-            records_by_id[_id]
-            for _id in EXAMPLE_ANNOTATION_IDS
-            if _id in records_by_id
-        ]
-    else:
-        complete_records = [r for r in records if _is_complete(r)]
-        source_records = complete_records if complete_records else records
-        selected_records = source_records[-5:]
-        selected_records.reverse()
-
-    samples = []
-    for idx, r in enumerate(selected_records, start=1):
-        samples.append({
-            "label": f"Sample {idx} ({r.get('region', 'Unknown')} / {r.get('state', 'Unknown')})",
-            "region": r.get("region", ""),
-            "state": r.get("state", ""),
-            "prompts": r.get("prompts", {}),
-            "outputs": r.get("outputs", {}),
-            "ground_truth": r.get("ground_truth", ""),
-            "references": r.get("references", ""),
-            "expert_reviews": r.get("expert_reviews", ""),
-            "isAccept": r.get("isAccept", ""),
-            "annotator_addressed": r.get("annotator_addressed", ""),
-        })
-
-    return render_template("examples.html", samples=samples)
-
-@app.route("/confirm", methods=["POST"])
-@login_required
-def confirm():
-
-    draft_id = session.pop("draft_id", None)
-    editing_id = session.pop("editing_id", None)
-
-    if not draft_id:
-        abort(400)
-
-    record = load_draft(draft_id)
-    if not record:
-        abort(409, description="Draft could not be loaded for confirmation.")
-
-    saved_id, mode = _persist_annotation_record(record, editing_id=editing_id)
-    delete_draft(draft_id)
-    print(f"confirm persisted annotation {saved_id} ({mode})")
-
-    return redirect("/")
-
-@app.route("/records")
+@app.get("/api/admin/annotations.csv")
 @admin_required
-def records():
-    records = load_records()
-    # show newest first
-    records.reverse()
-    return render_template("records.html", records=records)
+def api_admin_annotations_csv():
+    rows = [json_to_row(r) for r, _ in _filtered_admin_records()]
+    return _csv_response(HEADERS, rows, f"annotations_{datetime.now():%Y%m%d_%H%M%S}.csv")
 
-@app.route("/admin")
+
+@app.put("/api/admin/annotations/<annotation_id>/review")
 @admin_required
-def admin():
-    user = session.get("user")
-    data_source = BACKEND_LABEL
-    error = None
+def api_admin_expert_review(annotation_id):
+    record = get_record(annotation_id)
+    if not record:
+        raise ApiError("Annotation not found.", 404)
+    data = _json()
+    status = str(data.get("status") or "")
+    if status not in _STATUS_TO_STORED:
+        raise ApiError("Invalid status.")
+    record.update({
+        "isAccept": _STATUS_TO_STORED[status],
+        "expert_reviews": str(data.get("expert_reviews") or "").strip(),
+        # A fresh review requires the annotator to acknowledge the feedback again.
+        "annotator_addressed": "",
+    })
+    saved = save_record(record)
+    return jsonify({"record": saved, "status": _acceptance_status(saved["isAccept"])})
 
-    try:
-        records = load_annotation_records()
-    except Exception as e:
-        records = load_records()
-        data_source = "Local JSONL (fallback)"
-        error = f"Could not load records from {BACKEND_LABEL}: {e}. Showing local data."
 
-    query_state = (request.args.get("state") or "").strip()
-    query_annotator = (request.args.get("annotator") or "").strip()
-    query_validation = (request.args.get("validation") or "").strip()
-    query_onboarded = (request.args.get("onboarded") or "").strip()
-    query_drafts = (request.args.get("drafts") or "hide").strip() or "hide"
-    query_sort = (request.args.get("sort") or "date_desc").strip() or "date_desc"
-    query_download = (request.args.get("download") or "").strip().lower()
-    try:
-        query_page = max(int(request.args.get("page", "1")), 1)
-    except ValueError:
-        query_page = 1
-    results_per_page = 200
+@app.post("/api/admin/annotations/delete")
+@admin_required
+def api_admin_delete():
+    ids = [str(i) for i in (_json().get("ids") or [])]
+    deleted = delete_records(ids)
+    if PROMPT_SIMILARITY_ENABLED:
+        for i in ids:
+            remove_prompt_embedding(i)
+    return jsonify({"deleted": deleted})
 
-    filtered_records = []
+
+@app.get("/api/admin/peer-reviews.csv")
+@admin_required
+def api_admin_peer_reviews_csv():
+    columns = ["review_id"] + list(IAA_REVIEW_COLUMNS)
+    rows = [[row.get(c) for c in columns] for row in list_iaa_reviews_for_export()]
+    return _csv_response(columns, rows, "peer_reviews.csv")
+
+
+@app.get("/api/admin/stats")
+@admin_required
+def api_admin_stats():
+    records = load_annotation_records()
+    users = [u for u in users_store.list_users() if u["role"] == "annotator"]
+
+    per_region = {r: {"region": r, "annotations": 0, "reviewed": 0, "accepted": 0,
+                      "annotators": 0, "active_annotators": set()} for r in REGIONS}
+    for u in users:
+        if u.get("region") in per_region:
+            per_region[u["region"]]["annotators"] += 1
+    daily = Counter()
+    status_counts = Counter()
+    by_annotator = Counter()
     for r in records:
-        if query_state and (r.get("state") or "").strip() != query_state:
-            continue
-        if query_annotator:
-            annotator_name = (r.get("annotator_name") or "").strip().lower()
-            if query_annotator.lower() not in annotator_name:
-                continue
-        is_onboarded = _normalize_username(r.get("annotator_name")) in ONBOARDED_ANNOTATOR_SET
-        if query_onboarded == "only" and not is_onboarded:
-            continue
-        is_completed = _is_annotation_completed(r)
-        if query_drafts == "hide" and not is_completed:
-            continue
-        acceptance_status = _acceptance_status(r.get("isAccept"))
-        is_validated = acceptance_status != "pending"
-        if query_validation == "validated" and not is_validated:
-            continue
-        if query_validation == "non_validated" and is_validated:
-            continue
-        parsed_timestamp = _parse_record_datetime(r)
-        filtered_records.append({
-            **r,
-            "_is_completed": is_completed,
-            "_is_onboarded": is_onboarded,
-            "_acceptance_status": acceptance_status,
-            "_annotator_addressed_status": _annotator_addressed_status(r.get("annotator_addressed")),
-            "_is_validated": is_validated,
-            "_parsed_timestamp": parsed_timestamp,
-            "_sort_timestamp": parsed_timestamp.timestamp() if parsed_timestamp else float("-inf"),
-        })
+        status = _acceptance_status(r.get("isAccept"))
+        status_counts[status] += 1
+        by_annotator[r.get("annotator_name", "")] += 1
+        bucket = per_region.get(r.get("region"))
+        if bucket:
+            bucket["annotations"] += 1
+            bucket["reviewed"] += status != "pending"
+            bucket["accepted"] += status == "accepted"
+            bucket["active_annotators"].add(r.get("annotator_name"))
+        ts = _parse_ts(r)
+        if ts:
+            daily[ts.date().isoformat()] += 1
 
-    sort_options = {
-        "date_desc": {
-            "label": "Newest First",
-            "key": lambda r: (
-                r.get("_sort_timestamp", float("-inf")),
-                (r.get("annotator_name") or "").strip().casefold(),
-            ),
-            "reverse": True,
-        },
-        "date_asc": {
-            "label": "Oldest First",
-            "key": lambda r: (
-                r.get("_sort_timestamp", float("-inf")),
-                (r.get("annotator_name") or "").strip().casefold(),
-            ),
-            "reverse": False,
-        },
-        "name_asc": {
-            "label": "Annotator Name (A-Z)",
-            "key": lambda r: (
-                (r.get("annotator_name") or "").strip().casefold(),
-                (r.get("state") or "").strip().casefold(),
-                -r.get("_sort_timestamp", float("-inf")),
-            ),
-            "reverse": False,
-        },
-        "state_asc": {
-            "label": "Sub-region (A-Z)",
-            "key": lambda r: (
-                (r.get("state") or "").strip().casefold(),
-                (r.get("annotator_name") or "").strip().casefold(),
-                -r.get("_sort_timestamp", float("-inf")),
-            ),
-            "reverse": False,
-        },
-        "validation_desc": {
-            "label": "Validation Status",
-            "key": lambda r: (
-                0 if r.get("_is_validated") else 1,
-                (r.get("_acceptance_status") or "").strip(),
-                -r.get("_sort_timestamp", float("-inf")),
-            ),
-            "reverse": False,
-        },
-    }
-    selected_sort = sort_options.get(query_sort, sort_options["date_desc"])
-    if query_sort not in sort_options:
-        query_sort = "date_desc"
-    filtered_records.sort(key=selected_sort["key"], reverse=selected_sort["reverse"])
+    running, progress = 0, []
+    for day in sorted(daily):
+        running += daily[day]
+        progress.append({"date": day, "count": daily[day], "cumulative": running})
 
-    total_filtered_records = len(filtered_records)
-    query_summary_counts = {
-        "total": total_filtered_records,
-        "validated": sum(1 for record in filtered_records if record.get("_is_validated")),
-        "approved": sum(1 for record in filtered_records if record.get("_acceptance_status") == "accepted"),
-        "needs_restructuring": sum(
-            1 for record in filtered_records if record.get("_acceptance_status") == "needs_restructuring"
-        ),
-        "rejected": sum(1 for record in filtered_records if record.get("_acceptance_status") == "rejected"),
-    }
+    peer = defaultdict(list)
+    for row in list_completed_iaa_review_counts_by_region_and_reviewer():
+        peer[row["reviewer_region"]].append(
+            {"reviewer": row["reviewer_name"], "completed": int(row["completed_review_count"] or 0)}
+        )
 
-    if query_download == "csv":
-        csv_buffer = io.StringIO()
-        csv_writer = csv.writer(csv_buffer)
-        csv_writer.writerow(HEADERS)
+    return jsonify({
+        "totals": {
+            "annotations": len(records),
+            "complete": sum(1 for r in records if is_complete(r)),
+            "annotators": len(users),
+            "active_annotators": len([u for u in users if by_annotator.get(u["username"])]),
+            "pending_review": status_counts.get("pending", 0),
+            "accepted": status_counts.get("accepted", 0),
+        },
+        "status_counts": {s: status_counts.get(s, 0) for s in ("pending", "accepted", "needs_restructuring", "rejected")},
+        "regions": [{**v, "active_annotators": len(v["active_annotators"])} for v in per_region.values()],
+        "daily": progress,
+        "top_annotators": [{"username": u, "annotations": c} for u, c in by_annotator.most_common(10) if u],
+        "peer_reviews": [{"region": k, "reviewers": v} for k, v in sorted(peer.items())],
+    })
 
-        for record in filtered_records:
-            csv_writer.writerow(json_to_row(record))
 
-        timestamp_suffix = datetime.now().strftime("%Y%m%d_%H%M%S")
-        filename = f"admin_filtered_annotations_{timestamp_suffix}.csv"
+# ============================================================ admin: users
+
+@app.get("/api/admin/users")
+@admin_required
+def api_admin_users():
+    counts = Counter(r.get("annotator_name") for r in load_annotation_records())
+    users = [{**u, "annotation_count": counts.get(u["username"], 0)} for u in users_store.list_users()]
+    return jsonify({"items": users})
+
+
+@app.post("/api/admin/users")
+@admin_required
+def api_admin_create_user():
+    data = _json()
+    user = users_store.create_user(
+        data.get("username"), data.get("password"), data.get("role") or "annotator",
+        data.get("region") or None, data.get("onboarded", True), g.user["username"],
+    )
+    return jsonify({"user": user}), 201
+
+
+@app.patch("/api/admin/users/<username>")
+@admin_required
+def api_admin_update_user(username):
+    data = _json()
+    target = users_store.get_user(username)
+    if not target:
+        raise ApiError("User not found.", 404)
+    demoting = data.get("role") == "annotator" or data.get("active") is False
+    if target["role"] == "admin" and demoting and users_store.count_admins() <= 1:
+        raise ApiError("You can't remove the last active admin.")
+    if target["username"] == g.user["username"] and demoting:
+        raise ApiError("You can't deactivate or demote your own account.")
+    try:
+        user = users_store.update_user(
+            username,
+            region=data.get("region"),
+            role=data.get("role"),
+            onboarded=data.get("onboarded"),
+            active=data.get("active"),
+            password=data.get("password") or None,
+        )
+    except LookupError:
+        raise ApiError("User not found.", 404)
+    return jsonify({"user": user})
+
+
+@app.delete("/api/admin/users/<username>")
+@admin_required
+def api_admin_delete_user(username):
+    target = users_store.get_user(username)
+    if not target:
+        raise ApiError("User not found.", 404)
+    if target["username"] == g.user["username"]:
+        raise ApiError("You can't delete your own account.")
+    if target["role"] == "admin" and users_store.count_admins() <= 1:
+        raise ApiError("You can't delete the last admin.")
+    if any(r.get("annotator_name") == target["username"] for r in load_annotation_records()):
+        raise ApiError("This user has annotations; deactivate the account instead of deleting it.", 409)
+    users_store.delete_user(target["username"])
+    return jsonify({"ok": True})
+
+
+# ============================================================ single-page app
+
+@app.route("/api/<path:_unused>")
+def api_not_found(_unused):
+    return jsonify({"error": "Not found."}), 404
+
+
+@app.route("/", defaults={"path": ""})
+@app.route("/<path:path>")
+def spa(path):
+    if not (FRONTEND_DIST_DIR / "index.html").exists():
         return Response(
-            csv_buffer.getvalue(),
-            mimetype="text/csv",
-            headers={
-                "Content-Disposition": f'attachment; filename="{filename}"'
-            },
+            "The React app hasn't been built yet. Run `npm install && npm run build` in "
+            "frontend/, or use the Vite dev server (`npm run dev`, http://localhost:5173).",
+            status=503, mimetype="text/plain",
         )
-
-    show_query_summary = bool(request.args)
-    total_pages = max((total_filtered_records + results_per_page - 1) // results_per_page, 1)
-    if query_page > total_pages:
-        query_page = total_pages
-    start_index = (query_page - 1) * results_per_page
-    end_index = start_index + results_per_page
-    paginated_records = filtered_records[start_index:end_index]
-
-    pagination_params = {
-        "state": query_state,
-        "annotator": query_annotator,
-        "validation": query_validation,
-        "onboarded": query_onboarded,
-        "drafts": query_drafts,
-        "sort": query_sort,
-    }
-
-    def _admin_page_url(page_number):
-        params = {**pagination_params, "page": page_number}
-        clean_params = {key: value for key, value in params.items() if value not in ("", None)}
-        return f"{url_for('admin')}?{urlencode(clean_params)}"
-
-    export_params = {**pagination_params, "download": "csv"}
-    clean_export_params = {key: value for key, value in export_params.items() if value not in ("", None)}
-    csv_download_url = f"{url_for('admin')}?{urlencode(clean_export_params)}"
-
-    page_numbers = list(range(max(1, query_page - 2), min(total_pages, query_page + 2) + 1))
-
-    available_states = sorted({
-        (r.get("state") or "").strip()
-        for r in records
-        if (r.get("state") or "").strip()
-    })
-
-    return render_template(
-        "admin.html",
-        user=user,
-        region_state_map=REGION_STATE_MAP,
-        filtered_records=paginated_records,
-        total_filtered_records=total_filtered_records,
-        query_summary_counts=query_summary_counts,
-        show_query_summary=show_query_summary,
-        results_per_page=results_per_page,
-        current_page=query_page,
-        total_pages=total_pages,
-        page_numbers=page_numbers,
-        prev_page_url=_admin_page_url(query_page - 1) if query_page > 1 else None,
-        next_page_url=_admin_page_url(query_page + 1) if query_page < total_pages else None,
-        page_urls={page_number: _admin_page_url(page_number) for page_number in page_numbers},
-        csv_download_url=csv_download_url,
-        available_states=available_states,
-        query_state=query_state,
-        query_annotator=query_annotator,
-        query_validation=query_validation,
-        query_onboarded=query_onboarded,
-        query_drafts=query_drafts,
-        query_sort=query_sort,
-        sort_options={key: option["label"] for key, option in sort_options.items()},
-        data_source=data_source,
-        error=error,
-    )
-
-
-@app.route("/admin/dashboard-stats")
-@admin_required
-def admin_dashboard_stats():
-    data_source = BACKEND_LABEL
-    try:
-        records = load_annotation_records()
-    except Exception as e:
-        records = load_records()
-        data_source = f"Local JSONL (fallback): {e}"
-
-    try:
-        annotators = load_annotators()
-    except Exception as e:
-        annotators = []
-        data_source = f"{data_source} | Annotators fallback issue: {e}"
-
-    stats = _build_admin_dashboard_stats(records, annotators)
-    return jsonify({
-        "data_source": data_source,
-        **stats,
-    })
-
-
-@app.route("/admin/inter-annotator-review-stats")
-@admin_required
-def admin_inter_annotator_review_stats():
-    try:
-        reviewer_rows = list_completed_iaa_review_counts_by_state_and_reviewer()
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
-
-    state_groups = []
-    grouped_rows = defaultdict(list)
-    for row in reviewer_rows:
-        state_name = (row.get("reviewer_state") or "Unknown").strip() or "Unknown"
-        grouped_rows[state_name].append({
-            "reviewer_name": (row.get("reviewer_name") or "Unknown").strip() or "Unknown",
-            "completed_review_count": int(row.get("completed_review_count") or 0),
-        })
-
-    for state_name in sorted(grouped_rows.keys(), key=lambda value: value.casefold()):
-        state_groups.append({
-            "state": state_name,
-            "reviewers": grouped_rows[state_name],
-        })
-
-    return jsonify({
-        "state_groups": state_groups,
-    })
-
-
-@app.route("/admin/iaa-reviews.csv")
-@admin_required
-def export_iaa_reviews_csv():
-    output = io.StringIO()
-    writer = csv.DictWriter(output, fieldnames=["review_id"] + list(IAA_REVIEW_COLUMNS))
-    writer.writeheader()
-    for row in list_iaa_reviews_for_export():
-        writer.writerow(row)
-
-    csv_data = output.getvalue()
-    output.close()
-    return Response(
-        csv_data,
-        mimetype="text/csv",
-        headers={"Content-Disposition": "attachment; filename=iaa_reviews.csv"},
-    )
-
-
-@app.route("/admin/annotations.csv")
-@admin_required
-def export_annotations_csv():
-    try:
-        records = load_annotation_records()
-    except Exception as e:
-        abort(500, description=f"Could not export annotations: {e}")
-
-    output = io.StringIO()
-    writer = csv.writer(output)
-    writer.writerow(HEADERS)
-    for record in records:
-        writer.writerow(json_to_row(record))
-
-    csv_data = output.getvalue()
-    output.close()
-    return Response(
-        csv_data,
-        mimetype="text/csv",
-        headers={"Content-Disposition": "attachment; filename=annotations.csv"},
-    )
-
-
-@app.route("/admin/load/<annotation_id>", methods=["GET", "POST"])
-@admin_required
-def admin_load_annotation(annotation_id):
-    record, data_source, load_error = _load_annotation_record(annotation_id)
-    if not record:
-        abort(404)
-
-    admin_review_error = load_error
-
-    if request.method == "POST":
-        selected_acceptance = _normalize_acceptance_choice(request.form.get("isAccept"))
-        updated_record = {
-            **record,
-            "expert_reviews": (request.form.get("expert_reviews") or "").strip(),
-            "isAccept": selected_acceptance,
-            # A fresh restructure request should require the annotator to
-            # acknowledge/address the latest reviewer feedback again.
-            "annotator_addressed": "",
-        }
-
-        try:
-            update_record(annotation_id, updated_record)
-            _sync_local_record_fields(
-                annotation_id,
-                {
-                    "expert_reviews": updated_record.get("expert_reviews", ""),
-                    "isAccept": updated_record.get("isAccept", ""),
-                    "annotator_addressed": updated_record.get("annotator_addressed", ""),
-                },
-            )
-            return redirect(url_for("admin_load_annotation", annotation_id=annotation_id, saved="1"))
-        except Exception as e:
-            admin_review_error = f"Could not save expert review: {e}"
-            record = updated_record
-
-    return render_template(
-        "review.html",
-        record=record,
-        view_only=True,
-        back_url=url_for("admin"),
-        admin_review=True,
-        admin_review_saved=request.args.get("saved") == "1",
-        admin_review_error=admin_review_error,
-        admin_acceptance_value=_normalize_acceptance_choice(record.get("isAccept")),
-        annotator_addressed_status=_annotator_addressed_status(record.get("annotator_addressed")),
-        data_source=data_source,
-    )
-
-
-@app.route("/admin/delete", methods=["POST"])
-@admin_required
-def admin_delete():
-    print("💀 admin_delete called")
-    delete_ids = request.form.getlist("delete_ids")
-
-    # if not delete_ids:
-    #     return redirect(url_for("admin"))
-
-    records = load_records()
-
-    # Filter out deleted records
-    remaining = [r for r in records if r["id"] not in delete_ids]
-    for deleted_id in delete_ids:
-        remove_prompt_embedding(deleted_id)
-
-    # Rewrite JSONL
-    rewrite_jsonl(remaining)
-
-    replace_all_records(remaining)
-
-    return redirect(url_for("admin"))
-
-
-@app.route("/generate/<model>", methods=["POST"])
-@login_required
-def generate_model_output(model):
-    if model not in MODELS:
-        abort(404)
-    print(f"😋 {model} called")
-    data = request.json
-    prompt = data.get("prompt", "").strip()
-
-    if not prompt:
-        return jsonify({"error": "Empty prompt"}), 400
-
-    return jsonify({"text": generate_output(model, prompt)})
-
-@app.route("/references")
-def references():
-    return render_template("references.html")
-
-@app.route("/load-annotation", methods=["GET", "POST"])
-@login_required
-def load_annotation():
-
-    user = session["user"]["username"]
-    try:
-        records = load_annotation_records()
-        review_counts = count_completed_iaa_reviews_by_annotation()
-        print("REVIEW COUNTS" , review_counts)
-    except Exception as e:
-        return render_template(
-            "load_annotation.html",
-            error=f"Could not load annotations from {BACKEND_LABEL}: {e}",
-            user_records=[],
-            review_counts={}
-        )
-
-    # 🔒 Only current annotator's records (admins see all)
-    if session["user"]["role"] == "admin":
-        user_records = records
-    else:
-        user_records = [
-            r for r in records
-            if r["annotator_name"] == user
-        ]
-
-    user_records = [
-        {
-            **r,
-            "_is_completed": _is_annotation_completed(r),
-            "_acceptance_status": _acceptance_status(r.get("isAccept")),
-            "_annotator_addressed_status": _annotator_addressed_status(r.get("annotator_addressed")),
-        }
-        for r in user_records
-    ]
-
-    if request.method == "POST":
-        annotation_id = request.form.get("annotation_id", "").strip()
-        load_mode = request.form.get("load_mode", "edit")
-
-        if not annotation_id:
-            return render_template(
-                "load_annotation.html",
-                error="Please enter a valid ID",
-                user_records=user_records,
-                review_counts=review_counts
-            )
-
-        for record in records:
-            if record["id"] == annotation_id:
-                if load_mode == "view":
-                    return render_template(
-                        "review.html",
-                        record=record,
-                        view_only=True
-                    )
-
-                if (
-                    review_counts.get(annotation_id, 0) >= 1
-                    and _acceptance_status(record.get("isAccept")) != "needs_restructuring"
-                ):
-                    return render_template(
-                        "load_annotation.html",
-                        error="This annotation has already been reviewed and can no longer be edited.",
-                        user_records=user_records,
-                        review_counts=review_counts
-                    )
-
-                # 🔐 Security check — annotators can only load their own
-                if (
-                    session["user"]["role"] != "admin"
-                    and record["annotator_name"] != user
-                ):
-                    return render_template(
-                        "load_annotation.html",
-                        error="You can only load your own annotations.",
-                        user_records=user_records,
-                        review_counts=review_counts
-                    )
-
-                draft_id = save_draft(record)
-                session["draft_id"] = draft_id
-                session["editing_id"] = annotation_id
-
-                return redirect(url_for("annotate"))
-
-        return render_template(
-            "load_annotation.html",
-            error="Annotation ID not found",
-            user_records=user_records,
-            review_counts=review_counts
-        )
-
-    return render_template(
-        "load_annotation.html",
-        user_records=user_records,
-        review_counts=review_counts
-    )
-
-
-
-
-
-
-
+    target = FRONTEND_DIST_DIR / path
+    if path and target.is_file():
+        return send_from_directory(FRONTEND_DIST_DIR, path)
+    return send_from_directory(FRONTEND_DIST_DIR, "index.html")
 
 
 if __name__ == "__main__":
