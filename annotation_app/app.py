@@ -13,6 +13,7 @@ from datetime import datetime
 from functools import wraps
 
 from flask import Flask, Response, abort, g, jsonify, request, send_from_directory, session
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 import prompts_store
 import users_store
@@ -25,6 +26,7 @@ from config import (
     HEGEMONY_AXIS_LABELS,
     HEGEMONY_AXES,
     KEYS,
+    SESSION_COOKIE_SECURE,
     MODEL_REVIEW_PREFIXES,
     MODELS,
     PROFILE_FIELDS,
@@ -55,7 +57,13 @@ PEER_REVIEW_GUIDELINES_PDF = "Inter-Annotator-Review-Guidelines.pdf"
 
 app = Flask(__name__, static_folder=None)
 app.secret_key = KEYS["FLASK_SECRET_KEY"]
-app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax")
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=SESSION_COOKIE_SECURE,
+)
+# Behind Render's (or any) HTTPS proxy, trust X-Forwarded-Proto/Host from one hop.
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 initialize_iaa_storage()
 
 
@@ -196,6 +204,11 @@ def _csv_response(header, rows, filename):
 
 
 # ============================================================ config & auth
+
+@app.get("/api/health")
+def api_health():
+    return jsonify({"ok": True})
+
 
 @app.get("/api/config")
 def api_config():

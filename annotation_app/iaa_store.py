@@ -1,11 +1,10 @@
-import os
 import sqlite3
 from pathlib import Path
 
-from config import BASE_DIR
+from config import IAA_DB_PATH as CONFIG_IAA_DB_PATH
 
 
-IAA_DB_PATH = Path(os.environ.get("IAA_DB_PATH", Path(BASE_DIR) / "data" / "iaa_reviews.db"))
+IAA_DB_PATH = Path(CONFIG_IAA_DB_PATH)
 MODEL_OUTPUT_TARGETS = [
     "model1_base",
     "model1_identity",

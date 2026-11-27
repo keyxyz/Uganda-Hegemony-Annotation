@@ -1,11 +1,9 @@
-import json
 import os
 from pathlib import Path
 
 from werkzeug.security import generate_password_hash
 
 BASE_DIR = Path(__file__).resolve().parent
-DATA_DIR = BASE_DIR / "data"
 
 # Built React app (see ../frontend). Flask serves it in production.
 FRONTEND_DIST_DIR = BASE_DIR.parent / "frontend" / "dist"
@@ -96,35 +94,67 @@ PEER_REVIEW_ASSIGNMENT_CONFIGS = {}
 # Leave empty to show the latest complete annotations.
 EXAMPLE_ANNOTATION_IDS = []
 
-API_KEYS_PATH = BASE_DIR / "accounts" / "apikeys.json"
+# ============================================================ environment
+# All secrets and deployment settings come from environment variables:
+#
+#   FLASK_SECRET_KEY        signs session cookies (required in production)
+#   ADMIN_USERNAME          initial admin account (default "admin")
+#   ADMIN_PASSWORD          initial admin password (or ADMIN_PASSWORD_HASH, a Werkzeug hash);
+#                           required in production; only used to create the first admin
+#   GROQ_API_KEY            model generation
+#   DATA_DIR                where SQLite files and peer-review assignments live (default annotation_app/data)
+#   ANNOTATIONS_DB_PATH     override the annotations/users DB file (default $DATA_DIR/annotations.db)
+#   IAA_DB_PATH             override the peer-review DB file (default $DATA_DIR/iaa_reviews.db)
+#   SESSION_COOKIE_SECURE   "true" to send the session cookie over HTTPS only (default: true in production)
+#   APP_ENV                 "production" to enforce the required settings (automatic on Render)
 
-# One SQLite file holds annotations and user accounts.
-ANNOTATIONS_DB_PATH = os.environ.get("ANNOTATIONS_DB_PATH", str(DATA_DIR / "annotations.db"))
+IS_PRODUCTION = os.environ.get("APP_ENV", "").lower() == "production" or os.environ.get("RENDER", "").lower() == "true"
 
 
-def _local_dev_keys():
-	"""Keys used when accounts/apikeys.json is absent, for local testing only."""
+def _env_flag(name, default):
+	value = os.environ.get(name)
+	return default if value is None else value.strip().lower() in ("1", "true", "yes", "on")
+
+
+DATA_DIR = Path(os.environ.get("DATA_DIR") or BASE_DIR / "data")
+ANNOTATIONS_DB_PATH = os.environ.get("ANNOTATIONS_DB_PATH") or str(DATA_DIR / "annotations.db")
+IAA_DB_PATH = os.environ.get("IAA_DB_PATH") or str(DATA_DIR / "iaa_reviews.db")
+PEER_REVIEW_ASSIGNMENTS_PATH = DATA_DIR / "peer_review_assignments.json"
+SESSION_COOKIE_SECURE = _env_flag("SESSION_COOKIE_SECURE", IS_PRODUCTION)
+
+
+def _load_keys():
+	secret = os.environ.get("FLASK_SECRET_KEY", "")
+	admin_password = os.environ.get("ADMIN_PASSWORD", "")
+	admin_hash = os.environ.get("ADMIN_PASSWORD_HASH", "")
 	groq_key = os.environ.get("GROQ_API_KEY", "")
-	keys = {
-		"FLASK_SECRET_KEY": os.environ.get("FLASK_SECRET_KEY", "local-dev-secret-key"),
-		"ADMIN_USERNAME": os.environ.get("ADMIN_USERNAME", "admin"),
-		"ADMIN_PASSWORD_HASH": generate_password_hash(os.environ.get("ADMIN_PASSWORD", "admin")),
-		"GROQ_API_KEY": groq_key,
-	}
-	print(
-		f"⚠️  {API_KEYS_PATH} not found — using local dev keys "
-		f"(initial admin login: {keys['ADMIN_USERNAME']} / $ADMIN_PASSWORD or 'admin')."
-	)
+
+	if IS_PRODUCTION:
+		missing = [name for name, value in (
+			("FLASK_SECRET_KEY", secret),
+			("ADMIN_PASSWORD (or ADMIN_PASSWORD_HASH)", admin_password or admin_hash),
+		) if not value]
+		if missing:
+			raise RuntimeError(f"Missing required environment variables: {', '.join(missing)}")
+	else:
+		if not secret:
+			secret = "local-dev-secret-key"
+			print("⚠️  FLASK_SECRET_KEY not set — using an insecure development key.")
+		if not (admin_password or admin_hash):
+			admin_password = "admin"
+			print("⚠️  ADMIN_PASSWORD not set — the initial admin login is admin / admin.")
 	if not groq_key:
 		print("⚠️  GROQ_API_KEY not set — model generation will fail.")
-	return keys
+
+	return {
+		"FLASK_SECRET_KEY": secret,
+		"ADMIN_USERNAME": os.environ.get("ADMIN_USERNAME") or "admin",
+		"ADMIN_PASSWORD_HASH": admin_hash or generate_password_hash(admin_password),
+		"GROQ_API_KEY": groq_key,
+	}
 
 
-if API_KEYS_PATH.exists():
-	with open(API_KEYS_PATH, "r") as f:
-		KEYS = json.load(f)
-else:
-	KEYS = _local_dev_keys()
+KEYS = _load_keys()
 
 
 def _build_headers():

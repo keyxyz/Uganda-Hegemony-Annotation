@@ -1,0 +1,14 @@
+.git
+**/__pycache__
+**/*.pyc
+**/.venv
+**/venv
+frontend/node_modules
+frontend/dist
+annotation_app/data
+annotation_app/accounts
+annotation_app/static/annotations.jsonl
+**/annotators.json*
+**/.env
+**/.env.*
+.DS_Store

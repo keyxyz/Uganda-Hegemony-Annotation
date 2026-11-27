@@ -36,21 +36,23 @@ Open **http://localhost:5173** and log in as `admin` / `admin`. Then:
 
 ## Configuration
 
-### `annotation_app/accounts/apikeys.json` (optional locally, required in production)
+### Environment variables
 
-```json
-{
-  "FLASK_SECRET_KEY": "a-long-random-string",
-  "ADMIN_USERNAME": "admin",
-  "ADMIN_PASSWORD_HASH": "werkzeug-hash-of-the-initial-admin-password",
-  "GROQ_API_KEY": "gsk_..."
-}
-```
+All secrets and deployment settings are environment variables; there are no key files.
 
-- **Secret key:** generate one with `python -c "import secrets; print(secrets.token_hex(32))"`.
-- **Admin password hash:** generate one with `python -c "from werkzeug.security import generate_password_hash as g; print(g('your-password'))"`.
-- **Initial admin:** `ADMIN_USERNAME` / `ADMIN_PASSWORD_HASH` create the first admin account the first time the app starts. Every other account is created in the app.
-- **Without the file:** local dev keys are used instead (admin `admin` / `admin`, overridable with `ADMIN_USERNAME`, `ADMIN_PASSWORD`, `GROQ_API_KEY` and `FLASK_SECRET_KEY` environment variables).
+| Variable | Required | What it does |
+|---|---|---|
+| `FLASK_SECRET_KEY` | in production | Signs session cookies. Generate with `python -c "import secrets; print(secrets.token_hex(32))"`. |
+| `ADMIN_USERNAME` | no (default `admin`) | Username of the initial admin account. |
+| `ADMIN_PASSWORD` | in production | Password of the initial admin account. `ADMIN_PASSWORD_HASH` (a Werkzeug hash) works instead. |
+| `GROQ_API_KEY` | for generation | Groq API key for all model calls. |
+| `DATA_DIR` | no (default `annotation_app/data`) | Folder for the SQLite databases and peer-review assignments. On Render, the persistent disk. |
+| `ANNOTATIONS_DB_PATH`, `IAA_DB_PATH` | no | Override the individual database files. |
+| `SESSION_COOKIE_SECURE` | no | `true` sends the session cookie over HTTPS only. Defaults to `true` in production. |
+| `APP_ENV` | no | `production` makes the app refuse to start without the required variables. Set automatically on Render and in the Docker image. |
+
+- **Initial admin:** `ADMIN_USERNAME` / `ADMIN_PASSWORD` only create the first admin, when no admin exists yet. Changing them later has no effect; change passwords in the app instead (*Users* or *Account settings*).
+- **Locally**, nothing is required: without these variables the app uses a development secret and the login `admin` / `admin`, and prints a warning.
 
 ### `annotation_app/config.py`
 
@@ -67,6 +69,27 @@ Open **http://localhost:5173** and log in as `admin` / `admin`. Then:
 
 ---
 
+## Deploy to Render
+
+The repo includes a `Dockerfile` (builds the frontend, then runs Flask with gunicorn) and a `render.yaml` Blueprint.
+
+1. Push the repo to GitHub or GitLab.
+2. In Render: **New → Blueprint**, pick the repo. Render reads `render.yaml` and creates one web service with:
+   - a **1 GB persistent disk** at `/var/data` (`DATA_DIR`), so the SQLite data survives deploys and restarts;
+   - a generated `FLASK_SECRET_KEY`, and `ADMIN_USERNAME=admin`.
+3. When asked, enter **`ADMIN_PASSWORD`** and **`GROQ_API_KEY`**.
+4. After the first deploy, open the service URL, log in as `admin`, add prompts under *Prompt bank* and create annotators under *Users*.
+
+Notes:
+
+- **A paid instance is required.** Render only attaches persistent disks to paid instances (the Blueprint uses `starter`). On the free plan the filesystem is wiped on every deploy and restart, which would delete all annotations and accounts.
+- **Branch and region:** the Blueprint deploys the `uganda-adaptation` branch in Frankfurt; change `branch` / `region` in `render.yaml` if needed.
+- **One instance only:** SQLite lives on the disk of a single instance, so don't scale the service beyond one instance.
+- **Backups:** in the service's *Shell* tab, run `sqlite3 /var/data/annotations.db ".backup /var/data/annotations-backup.db"` (and the same for `iaa_reviews.db`), or rely on Render's disk snapshots.
+- **Without the Blueprint:** create a *Web Service* with runtime **Docker**, add a disk mounted at `/var/data`, set the environment variables above (`DATA_DIR=/var/data`), and set the health check path to `/api/health`.
+
+---
+
 ## Roles and workflow
 
 | Role | Can do |
@@ -77,7 +100,7 @@ Open **http://localhost:5173** and log in as `admin` / `admin`. Then:
 1. **Publish prompts.** In *Prompt bank*, the admin adds base + identity-primed prompt pairs, one at a time or by CSV import (columns `base_prompt`, `identity_prompt`, optional `notes` and `max_annotations`). Every active prompt is visible to every annotator. Each annotator can annotate a prompt once; an optional cap limits how many annotators take it. A prompt's text is locked once it has annotations, and a prompt with annotations can be deactivated but not deleted.
 2. **Annotate.** The annotator picks a prompt under *Prompts*. The prompt pair is read-only; the steps are each model, then Ground truth, then Review. Annotations autosave and can be resumed from *My annotations*.
 3. **Expert review.** An admin opens the annotation and gives a decision with comments. On *Needs changes*, the annotator edits the annotation and marks the feedback as addressed.
-4. **Peer review.** For each region listed in `PEER_REVIEW_ASSIGNMENT_CONFIGS`, a seeded sample of each listed annotator's *accepted* work is split among the other listed annotators. Assignments are saved to `inter_annotator_review_assignments.json`, so they stay stable. Once an annotation has a peer review it can no longer be edited, unless an admin marks it *Needs changes*.
+4. **Peer review.** For each region listed in `PEER_REVIEW_ASSIGNMENT_CONFIGS`, a seeded sample of each listed annotator's *accepted* work is split among the other listed annotators. Assignments are saved to `$DATA_DIR/peer_review_assignments.json`, so they stay stable. Once an annotation has a peer review it can no longer be edited, unless an admin marks it *Needs changes*.
 
 ```python
 PEER_REVIEW_ASSIGNMENT_CONFIGS = {
@@ -95,11 +118,11 @@ PEER_REVIEW_ASSIGNMENT_CONFIGS = {
 
 | What | Where |
 |---|---|
-| Annotations, users, prompt bank | `annotation_app/data/annotations.db` (SQLite; set `ANNOTATIONS_DB_PATH` to move it) |
-| Peer reviews | `annotation_app/data/iaa_reviews.db` (`IAA_DB_PATH`) |
-| Peer-review assignments | `annotation_app/inter_annotator_review_assignments.json` |
+| Annotations, users, prompt bank | `$DATA_DIR/annotations.db` |
+| Peer reviews | `$DATA_DIR/iaa_reviews.db` |
+| Peer-review assignments | `$DATA_DIR/peer_review_assignments.json` |
 
-`data/`, `accounts/` and `annotators.json*` are gitignored. To back up the data, copy the `data/` folder while the app is stopped.
+`DATA_DIR` defaults to `annotation_app/data/`, which is gitignored. To back up a running app safely, use `sqlite3 $DATA_DIR/annotations.db ".backup annotations-backup.db"` (same for `iaa_reviews.db`).
 
 **Exports** (admin): *Dashboard* or *All annotations* → **Export CSV**, which respects the current filters, and **Peer reviews CSV**.
 
@@ -151,4 +174,4 @@ Write requests must send JSON (`Content-Type: application/json`). Together with 
 | "Can't reach the server" in the app | Start Flask (`python app.py` in `annotation_app/`). |
 | Generation fails | Check `GROQ_API_KEY`, and check Groq rate limits (console.groq.com → Settings → Limits). |
 | An annotator can't see *Peer review* | In *Users*, turn on **Onboarded** for them, and add them to the right region in `PEER_REVIEW_ASSIGNMENT_CONFIGS`. |
-| Forgot the admin password | Another admin can reset it in *Users*. Otherwise, delete the admin row from the `users` table and restart; the account is recreated from `apikeys.json`. |
+| Forgot the admin password | Another admin can reset it in *Users*. Otherwise, delete the admin row from the `users` table and restart; the account is recreated from `ADMIN_USERNAME` / `ADMIN_PASSWORD`. |

@@ -1,0 +1,25 @@
+# Render Blueprint: New > Blueprint, pick this repo. Render asks for the values marked sync: false.
+services:
+  - type: web
+    name: uganda-hegemony-annotation
+    runtime: docker
+    # A persistent disk (needed for SQLite) requires a paid instance type.
+    plan: starter
+    region: frankfurt
+    branch: uganda-adaptation
+    healthCheckPath: /api/health
+    disk:
+      name: data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: DATA_DIR
+        value: /var/data
+      - key: FLASK_SECRET_KEY
+        generateValue: true
+      - key: ADMIN_USERNAME
+        value: admin
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false

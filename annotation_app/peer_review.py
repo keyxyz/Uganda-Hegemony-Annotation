@@ -3,17 +3,17 @@ Peer (inter-annotator) review: who may review, which annotations they're assigne
 and validation of submitted reviews.
 
 Assignments are generated per region from PEER_REVIEW_ASSIGNMENT_CONFIGS (config.py)
-and persisted in inter_annotator_review_assignments.json so they stay stable.
+and persisted in $DATA_DIR/peer_review_assignments.json so they stay stable.
 """
 
 import json
 import random
 from collections import defaultdict
 
-from config import BASE_DIR, MODEL_KEYS, MODEL_REVIEW_PREFIXES, PEER_REVIEW_ASSIGNMENT_CONFIGS
+from config import MODEL_KEYS, MODEL_REVIEW_PREFIXES, PEER_REVIEW_ASSIGNMENT_CONFIGS, PEER_REVIEW_ASSIGNMENTS_PATH
 from storage import KINDS, now_iso
 
-ASSIGNMENTS_PATH = BASE_DIR / "inter_annotator_review_assignments.json"
+ASSIGNMENTS_PATH = PEER_REVIEW_ASSIGNMENTS_PATH
 
 # Review fields: (db column, required). Scores are 1–5; comment columns end in _comment.
 PROMPT_FIELDS = [
@@ -70,6 +70,7 @@ def _load_persisted():
 
 
 def _save_persisted(data):
+    ASSIGNMENTS_PATH.parent.mkdir(parents=True, exist_ok=True)
     ASSIGNMENTS_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
 

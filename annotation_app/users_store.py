@@ -2,8 +2,8 @@
 User accounts (admins and annotators), stored in the same SQLite file as annotations.
 
 Admins create annotator accounts; there is no self-signup. Annotators complete their
-demographic profile on first login. The admin from accounts/apikeys.json (or the
-local dev defaults) is created on startup if no admin account exists yet.
+demographic profile on first login. An initial admin (ADMIN_USERNAME / ADMIN_PASSWORD
+environment variables) is created on startup if no admin account exists yet.
 """
 
 import json

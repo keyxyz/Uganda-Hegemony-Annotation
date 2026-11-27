@@ -20,7 +20,7 @@ _MODEL_PARAMS = {
 def generate_output(model_key: str, prompt: str) -> str:
     """Generate a response from one of the configured models via Groq."""
     if not _GROQ_API_KEY:
-        raise RuntimeError("GROQ_API_KEY is not set (accounts/apikeys.json or environment).")
+        raise RuntimeError("GROQ_API_KEY environment variable is not set.")
 
     _label, model_id = MODELS[model_key]
     payload = {

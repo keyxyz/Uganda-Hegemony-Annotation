@@ -4,7 +4,7 @@ from pathlib import Path
 
 
 BASE_DIR = Path(__file__).resolve().parents[1]
-ASSIGNMENTS_PATH = BASE_DIR / "data" / "inter_annotator_review_assignments.json"
+ASSIGNMENTS_PATH = BASE_DIR / "data" / "peer_review_assignments.json"
 ANNOTATIONS_CSV_PATH = BASE_DIR / "data" / "annotations_sheet1.csv"
 OUTPUT_PATH = BASE_DIR / "data" / "inter_annotator_review_assignment_visualization.md"
 
