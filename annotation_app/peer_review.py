@@ -3,17 +3,16 @@ Peer (inter-annotator) review: who may review, which annotations they're assigne
 and validation of submitted reviews.
 
 Assignments are generated per region from PEER_REVIEW_ASSIGNMENT_CONFIGS (config.py)
-and persisted in $DATA_DIR/peer_review_assignments.json so they stay stable.
+and stored in the peer_review_assignments table the first time they're needed, so they stay stable.
 """
 
 import json
 import random
 from collections import defaultdict
 
-from config import MODEL_KEYS, MODEL_REVIEW_PREFIXES, PEER_REVIEW_ASSIGNMENT_CONFIGS, PEER_REVIEW_ASSIGNMENTS_PATH
+import db
+from config import MODEL_KEYS, MODEL_REVIEW_PREFIXES, PEER_REVIEW_ASSIGNMENT_CONFIGS
 from storage import KINDS, now_iso
-
-ASSIGNMENTS_PATH = PEER_REVIEW_ASSIGNMENTS_PATH
 
 # Review fields: (db column, required). Scores are 1–5; comment columns end in _comment.
 PROMPT_FIELDS = [
@@ -59,19 +58,39 @@ def can_peer_review(user) -> bool:
 
 # ---------------------------------------------------------------- assignments
 
-def _load_persisted():
-    if not ASSIGNMENTS_PATH.exists():
-        return {}
-    try:
-        data = json.loads(ASSIGNMENTS_PATH.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    return data if isinstance(data, dict) else {}
+def initialize_peer_review_storage():
+    db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS peer_review_assignments (
+            region TEXT PRIMARY KEY,
+            assignment_json TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )
+        """
+    )
 
 
-def _save_persisted(data):
-    ASSIGNMENTS_PATH.parent.mkdir(parents=True, exist_ok=True)
-    ASSIGNMENTS_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+def _load_persisted() -> dict:
+    """region key -> stored assignment."""
+    out = {}
+    for row in db.query("SELECT region, assignment_json FROM peer_review_assignments"):
+        try:
+            data = json.loads(row["assignment_json"])
+        except (TypeError, json.JSONDecodeError):
+            continue
+        if isinstance(data, dict):
+            out[row["region"]] = data
+    return out
+
+
+def _save_persisted(key: str, assignment: dict) -> dict:
+    """Store an assignment unless one already exists (first writer wins); return the stored one."""
+    db.execute(
+        "INSERT OR IGNORE INTO peer_review_assignments (region, assignment_json, created_at) VALUES (?, ?, ?)",
+        (key, json.dumps(assignment, ensure_ascii=False), now_iso()),
+    )
+    row = db.query_one("SELECT assignment_json FROM peer_review_assignments WHERE region = ?", (key,))
+    return json.loads(row["assignment_json"]) if row else assignment
 
 
 def _sorted(records):
@@ -138,8 +157,7 @@ def _region_assignment(records, region, onboarded_usernames):
         return persisted[key]
     generated = _generate_region_assignment(records, region, onboarded_usernames)
     if generated:
-        persisted[key] = generated
-        _save_persisted(persisted)
+        return _save_persisted(key, generated)
     return generated
 
 
@@ -202,3 +220,6 @@ def review_row_to_answers(row) -> dict:
         column: ("" if row.get(column) is None else str(row.get(column)))
         for column, _ in REVIEW_FIELDS
     }
+
+
+initialize_peer_review_storage()

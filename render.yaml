@@ -1,25 +1,23 @@
-# Render Blueprint: New > Blueprint, pick this repo. Render asks for the values marked sync: false.
+# Optional Render Blueprint (New > Blueprint). The app itself is host-agnostic: any platform
+# that runs the Dockerfile and sets the environment variables below works.
 services:
   - type: web
     name: uganda-hegemony-annotation
     runtime: docker
-    # A persistent disk (needed for SQLite) requires a paid instance type.
-    plan: starter
+    plan: free
     region: frankfurt
     branch: uganda-adaptation
     healthCheckPath: /api/health
-    disk:
-      name: data
-      mountPath: /var/data
-      sizeGB: 1
     envVars:
-      - key: DATA_DIR
-        value: /var/data
       - key: FLASK_SECRET_KEY
         generateValue: true
       - key: ADMIN_USERNAME
         value: admin
       - key: ADMIN_PASSWORD
+        sync: false
+      - key: TURSO_DATABASE_URL
+        sync: false
+      - key: TURSO_AUTH_TOKEN
         sync: false
       - key: GROQ_API_KEY
         sync: false

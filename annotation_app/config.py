@@ -102,13 +102,15 @@ EXAMPLE_ANNOTATION_IDS = []
 #   ADMIN_PASSWORD          initial admin password (or ADMIN_PASSWORD_HASH, a Werkzeug hash);
 #                           required in production; only used to create the first admin
 #   GROQ_API_KEY            model generation
-#   DATA_DIR                where SQLite files and peer-review assignments live (default annotation_app/data)
-#   ANNOTATIONS_DB_PATH     override the annotations/users DB file (default $DATA_DIR/annotations.db)
-#   IAA_DB_PATH             override the peer-review DB file (default $DATA_DIR/iaa_reviews.db)
+#   TURSO_DATABASE_URL      Turso/libSQL database URL, e.g. libsql://<db>-<org>.turso.io
+#                           (required in production; defaults to http://127.0.0.1:8080, i.e. `turso dev`)
+#   TURSO_AUTH_TOKEN        Turso database token (not needed for `turso dev`)
 #   SESSION_COOKIE_SECURE   "true" to send the session cookie over HTTPS only (default: true in production)
-#   APP_ENV                 "production" to enforce the required settings (automatic on Render)
+#   APP_ENV                 "production" to enforce the required settings (set in the Dockerfile)
+#
+# Nothing is written to local disk: all data lives in the Turso database.
 
-IS_PRODUCTION = os.environ.get("APP_ENV", "").lower() == "production" or os.environ.get("RENDER", "").lower() == "true"
+IS_PRODUCTION = os.environ.get("APP_ENV", "").strip().lower() == "production"
 
 
 def _env_flag(name, default):
@@ -116,10 +118,13 @@ def _env_flag(name, default):
 	return default if value is None else value.strip().lower() in ("1", "true", "yes", "on")
 
 
-DATA_DIR = Path(os.environ.get("DATA_DIR") or BASE_DIR / "data")
-ANNOTATIONS_DB_PATH = os.environ.get("ANNOTATIONS_DB_PATH") or str(DATA_DIR / "annotations.db")
-IAA_DB_PATH = os.environ.get("IAA_DB_PATH") or str(DATA_DIR / "iaa_reviews.db")
-PEER_REVIEW_ASSIGNMENTS_PATH = DATA_DIR / "peer_review_assignments.json"
+TURSO_DATABASE_URL = os.environ.get("TURSO_DATABASE_URL", "").strip()
+TURSO_AUTH_TOKEN = os.environ.get("TURSO_AUTH_TOKEN", "").strip()
+if not TURSO_DATABASE_URL:
+	if IS_PRODUCTION:
+		raise RuntimeError("Missing required environment variable: TURSO_DATABASE_URL")
+	TURSO_DATABASE_URL = "http://127.0.0.1:8080"
+	print("⚠️  TURSO_DATABASE_URL not set — using a local `turso dev` server at http://127.0.0.1:8080.")
 SESSION_COOKIE_SECURE = _env_flag("SESSION_COOKIE_SECURE", IS_PRODUCTION)
 
 

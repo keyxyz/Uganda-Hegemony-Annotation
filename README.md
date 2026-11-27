@@ -2,21 +2,25 @@
 
 A web app for studying **Ugandan cultural hegemony in LLM outputs**. Admins publish prompt pairs to a prompt bank; annotators pick a prompt, generate responses from two open models, tag hegemonic framings across eight axes, and write a corrective ground-truth response. An admin reviews each annotation, and onboarded annotators peer-review each other's accepted work.
 
-- **Backend:** Flask JSON API (`annotation_app/`), SQLite storage, models via Groq.
+- **Backend:** Flask JSON API (`annotation_app/`), data in a [Turso](https://turso.tech) (libSQL) database, models via Groq. Nothing is stored on local disk.
 - **Frontend:** React + TypeScript + Vite + Tailwind CSS + shadcn/ui (`frontend/`), built around the shadcn Sidebar.
 
 ---
 
 ## Quick start (local)
 
-Requirements: Python 3.10+, Node 20+.
+Requirements: Python 3.10+, Node 20+, and a database: either a Turso database, or the [Turso CLI](https://docs.turso.tech/cli/introduction) for a local one.
 
 ```bash
+# 0. Database (terminal 0) — skip if you point TURSO_DATABASE_URL at a Turso database
+turso dev                          # local libSQL server on http://127.0.0.1:8080 (in memory)
+
 # 1. Backend (terminal 1)
 cd annotation_app
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 export GROQ_API_KEY=gsk_...        # needed to generate model responses
+# export TURSO_DATABASE_URL=libsql://<db>-<org>.turso.io TURSO_AUTH_TOKEN=...   # to use a Turso database
 python app.py                      # API on http://127.0.0.1:5000
 
 # 2. Frontend (terminal 2)
@@ -45,14 +49,15 @@ All secrets and deployment settings are environment variables; there are no key 
 | `FLASK_SECRET_KEY` | in production | Signs session cookies. Generate with `python -c "import secrets; print(secrets.token_hex(32))"`. |
 | `ADMIN_USERNAME` | no (default `admin`) | Username of the initial admin account. |
 | `ADMIN_PASSWORD` | in production | Password of the initial admin account. `ADMIN_PASSWORD_HASH` (a Werkzeug hash) works instead. |
+| `TURSO_DATABASE_URL` | in production | Database URL, e.g. `libsql://<db>-<org>.turso.io` (`turso db show <db> --url`). Defaults to `http://127.0.0.1:8080` (`turso dev`) locally. |
+| `TURSO_AUTH_TOKEN` | with Turso | Database token (`turso db tokens create <db>`). Not needed for `turso dev`. |
 | `GROQ_API_KEY` | for generation | Groq API key for all model calls. |
-| `DATA_DIR` | no (default `annotation_app/data`) | Folder for the SQLite databases and peer-review assignments. On Render, the persistent disk. |
-| `ANNOTATIONS_DB_PATH`, `IAA_DB_PATH` | no | Override the individual database files. |
 | `SESSION_COOKIE_SECURE` | no | `true` sends the session cookie over HTTPS only. Defaults to `true` in production. |
-| `APP_ENV` | no | `production` makes the app refuse to start without the required variables. Set automatically on Render and in the Docker image. |
+| `APP_ENV` | no | `production` makes the app refuse to start without the required variables. Set in the Docker image. |
 
 - **Initial admin:** `ADMIN_USERNAME` / `ADMIN_PASSWORD` only create the first admin, when no admin exists yet. Changing them later has no effect; change passwords in the app instead (*Users* or *Account settings*).
-- **Locally**, nothing is required: without these variables the app uses a development secret and the login `admin` / `admin`, and prints a warning.
+- **Locally**, only a database is needed: without the other variables the app uses a development secret and the login `admin` / `admin`, and prints a warning.
+- **Tables** are created automatically on first start, so a new, empty Turso database is all you need.
 
 ### `annotation_app/config.py`
 
@@ -69,24 +74,27 @@ All secrets and deployment settings are environment variables; there are no key 
 
 ---
 
-## Deploy to Render
+## Deploy
 
-The repo includes a `Dockerfile` (builds the frontend, then runs Flask with gunicorn) and a `render.yaml` Blueprint.
+The app is a single stateless container: the `Dockerfile` builds the frontend and runs Flask with gunicorn on `$PORT` (default 10000). All data lives in Turso, so any host that runs Docker containers works (Render, Fly.io, Railway, Google Cloud Run, a VPS, …), the free tiers included, and you can run more than one instance.
 
-1. Push the repo to GitHub or GitLab.
-2. In Render: **New → Blueprint**, pick the repo. Render reads `render.yaml` and creates one web service with:
-   - a **1 GB persistent disk** at `/var/data` (`DATA_DIR`), so the SQLite data survives deploys and restarts;
-   - a generated `FLASK_SECRET_KEY`, and `ADMIN_USERNAME=admin`.
-3. When asked, enter **`ADMIN_PASSWORD`** and **`GROQ_API_KEY`**.
-4. After the first deploy, open the service URL, log in as `admin`, add prompts under *Prompt bank* and create annotators under *Users*.
+1. **Create the database:**
+   ```bash
+   turso db create uganda-hegemony --location fra     # pick a location near your app host
+   turso db show uganda-hegemony --url                # -> TURSO_DATABASE_URL
+   turso db tokens create uganda-hegemony             # -> TURSO_AUTH_TOKEN
+   ```
+2. **Deploy the container** from the repo's `Dockerfile` and set the environment variables: `FLASK_SECRET_KEY`, `ADMIN_PASSWORD`, `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN` and `GROQ_API_KEY` (plus `ADMIN_USERNAME` if not `admin`). Use `/api/health` as the health check.
+3. **First login:** open the app, log in as the admin, add prompts under *Prompt bank* and create annotators under *Users*.
 
-Notes:
+**Render:** `render.yaml` is a ready-made Blueprint (*New → Blueprint*, pick the repo). It uses the free plan and asks for the secret values; `FLASK_SECRET_KEY` is generated. It deploys the `uganda-adaptation` branch in Frankfurt; change `branch` / `region` if needed.
 
-- **A paid instance is required.** Render only attaches persistent disks to paid instances (the Blueprint uses `starter`). On the free plan the filesystem is wiped on every deploy and restart, which would delete all annotations and accounts.
-- **Branch and region:** the Blueprint deploys the `uganda-adaptation` branch in Frankfurt; change `branch` / `region` in `render.yaml` if needed.
-- **One instance only:** SQLite lives on the disk of a single instance, so don't scale the service beyond one instance.
-- **Backups:** in the service's *Shell* tab, run `sqlite3 /var/data/annotations.db ".backup /var/data/annotations-backup.db"` (and the same for `iaa_reviews.db`), or rely on Render's disk snapshots.
-- **Without the Blueprint:** create a *Web Service* with runtime **Docker**, add a disk mounted at `/var/data`, set the environment variables above (`DATA_DIR=/var/data`), and set the health check path to `/api/health`.
+**Running the image yourself:**
+```bash
+docker build -t uganda-hegemony .
+docker run -p 10000:10000 -e FLASK_SECRET_KEY=... -e ADMIN_PASSWORD=... \
+  -e TURSO_DATABASE_URL=libsql://... -e TURSO_AUTH_TOKEN=... -e GROQ_API_KEY=... uganda-hegemony
+```
 
 ---
 
@@ -100,7 +108,7 @@ Notes:
 1. **Publish prompts.** In *Prompt bank*, the admin adds base + identity-primed prompt pairs, one at a time or by CSV import (columns `base_prompt`, `identity_prompt`, optional `notes` and `max_annotations`). Every active prompt is visible to every annotator. Each annotator can annotate a prompt once; an optional cap limits how many annotators take it. A prompt's text is locked once it has annotations, and a prompt with annotations can be deactivated but not deleted.
 2. **Annotate.** The annotator picks a prompt under *Prompts*. The prompt pair is read-only; the steps are each model, then Ground truth, then Review. Annotations autosave and can be resumed from *My annotations*.
 3. **Expert review.** An admin opens the annotation and gives a decision with comments. On *Needs changes*, the annotator edits the annotation and marks the feedback as addressed.
-4. **Peer review.** For each region listed in `PEER_REVIEW_ASSIGNMENT_CONFIGS`, a seeded sample of each listed annotator's *accepted* work is split among the other listed annotators. Assignments are saved to `$DATA_DIR/peer_review_assignments.json`, so they stay stable. Once an annotation has a peer review it can no longer be edited, unless an admin marks it *Needs changes*.
+4. **Peer review.** For each region listed in `PEER_REVIEW_ASSIGNMENT_CONFIGS`, a seeded sample of each listed annotator's *accepted* work is split among the other listed annotators. Assignments are stored in the database the first time they're needed, so they stay stable. Once an annotation has a peer review it can no longer be edited, unless an admin marks it *Needs changes*.
 
 ```python
 PEER_REVIEW_ASSIGNMENT_CONFIGS = {
@@ -116,17 +124,11 @@ PEER_REVIEW_ASSIGNMENT_CONFIGS = {
 
 ## Data
 
-| What | Where |
-|---|---|
-| Annotations, users, prompt bank | `$DATA_DIR/annotations.db` |
-| Peer reviews | `$DATA_DIR/iaa_reviews.db` |
-| Peer-review assignments | `$DATA_DIR/peer_review_assignments.json` |
+Everything is in the Turso database: tables `annotations`, `users`, `prompts`, `iaa_reviews` (peer reviews) and `peer_review_assignments`. No files are written to local disk.
 
-`DATA_DIR` defaults to `annotation_app/data/`, which is gitignored. To back up a running app safely, use `sqlite3 $DATA_DIR/annotations.db ".backup annotations-backup.db"` (same for `iaa_reviews.db`).
+**Backups:** Turso keeps point-in-time history (how far back depends on your plan). For your own copy, export the database with `turso db shell <db> .dump > backup.sql`.
 
 **Exports** (admin): *Dashboard* or *All annotations* → **Export CSV**, which respects the current filters, and **Peer reviews CSV**.
-
-**Older accounts:** on first start, accounts from the old self-signup `annotators.json` are imported into the database, and the file is renamed to `annotators.json.imported`.
 
 ---
 
@@ -137,7 +139,8 @@ annotation_app/
   app.py               Flask JSON API (/api/...) + serves frontend/dist
   config.py            Regions, axes, models, profile fields, links, peer-review groups
   users_store.py       Accounts (admin-created), login, profiles
-  annotation_db.py     Annotation records (SQLite, one JSON document per row)
+  db.py                Database access (libsql, remote Turso connection)
+  annotation_db.py     Annotation records (one JSON document per row)
   storage.py           Record normalisation + CSV flattening
   peer_review.py       Peer-review access, assignment sampling, answer validation
   iaa_store.py         Peer-review storage
@@ -172,6 +175,7 @@ Write requests must send JSON (`Content-Type: application/json`). Together with 
 |---|---|
 | "The React app hasn't been built yet" on :5000 | Run `npm run build` in `frontend/`, or use the dev server on :5173. |
 | "Can't reach the server" in the app | Start Flask (`python app.py` in `annotation_app/`). |
+| App won't start, or "A database error occurred" | Check `TURSO_DATABASE_URL` / `TURSO_AUTH_TOKEN`, or start `turso dev` locally. The server log shows the underlying error. |
 | Generation fails | Check `GROQ_API_KEY`, and check Groq rate limits (console.groq.com → Settings → Limits). |
 | An annotator can't see *Peer review* | In *Users*, turn on **Onboarded** for them, and add them to the right region in `PEER_REVIEW_ASSIGNMENT_CONFIGS`. |
 | Forgot the admin password | Another admin can reset it in *Users*. Otherwise, delete the admin row from the `users` table and restart; the account is recreated from `ADMIN_USERNAME` / `ADMIN_PASSWORD`. |

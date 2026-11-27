@@ -4,29 +4,26 @@ one and annotate it. Each annotator can annotate a prompt once; `max_annotations
 optionally caps the total across annotators.
 """
 
-from contextlib import closing
-
-from annotation_db import connect
+import db
 from storage import now_iso
 
 
 def _init():
-    with closing(connect()) as conn, conn:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS prompts (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                base_prompt TEXT NOT NULL,
-                identity_prompt TEXT NOT NULL,
-                notes TEXT NOT NULL DEFAULT '',
-                active INTEGER NOT NULL DEFAULT 1,
-                max_annotations INTEGER,
-                created_at TEXT NOT NULL,
-                created_by TEXT,
-                updated_at TEXT
-            )
-            """
+    db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS prompts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            base_prompt TEXT NOT NULL,
+            identity_prompt TEXT NOT NULL,
+            notes TEXT NOT NULL DEFAULT '',
+            active INTEGER NOT NULL DEFAULT 1,
+            max_annotations INTEGER,
+            created_at TEXT NOT NULL,
+            created_by TEXT,
+            updated_at TEXT
         )
+        """
+    )
 
 
 def _row(row) -> dict:
@@ -61,9 +58,7 @@ def _clean(data: dict) -> dict:
 
 
 def list_prompts() -> list:
-    with closing(connect()) as conn:
-        rows = conn.execute("SELECT * FROM prompts ORDER BY id").fetchall()
-    return [_row(r) for r in rows]
+    return [_row(r) for r in db.query("SELECT * FROM prompts ORDER BY id")]
 
 
 def get_prompt(prompt_id):
@@ -71,8 +66,7 @@ def get_prompt(prompt_id):
         prompt_id = int(prompt_id)
     except (TypeError, ValueError):
         return None
-    with closing(connect()) as conn:
-        return _row(conn.execute("SELECT * FROM prompts WHERE id = ?", (prompt_id,)).fetchone())
+    return _row(db.query_one("SELECT * FROM prompts WHERE id = ?", (prompt_id,)))
 
 
 def create_prompts(items: list, created_by: str) -> list:
@@ -85,18 +79,19 @@ def create_prompts(items: list, created_by: str) -> list:
             raise ValueError(f"Prompt {i + 1}: {e}") if len(items) > 1 else e
     if not cleaned:
         raise ValueError("No prompts to add.")
-    ids = []
-    with closing(connect()) as conn, conn:
-        for c in cleaned:
-            cur = conn.execute(
-                """
-                INSERT INTO prompts (base_prompt, identity_prompt, notes, max_annotations, created_at, created_by)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (c["base_prompt"], c["identity_prompt"], c["notes"], c["max_annotations"], now_iso(), created_by),
-            )
-            ids.append(cur.lastrowid)
-    return [get_prompt(i) for i in ids]
+    results = db.transaction([
+        (
+            """
+            INSERT INTO prompts (base_prompt, identity_prompt, notes, max_annotations, created_at, created_by)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (c["base_prompt"], c["identity_prompt"], c["notes"], c["max_annotations"], now_iso(), created_by),
+        )
+        for c in cleaned
+    ])
+    ids = [r.lastrowid for r in results]
+    rows = db.query(f"SELECT * FROM prompts WHERE id IN ({','.join('?' for _ in ids)}) ORDER BY id", ids)
+    return [_row(r) for r in rows]
 
 
 def update_prompt(prompt_id, data: dict, *, has_annotations: bool) -> dict:
@@ -119,14 +114,12 @@ def update_prompt(prompt_id, data: dict, *, has_annotations: bool) -> dict:
         sets.append("active = ?"); params.append(int(bool(data["active"])))
     if sets:
         sets.append("updated_at = ?"); params.append(now_iso())
-        with closing(connect()) as conn, conn:
-            conn.execute(f"UPDATE prompts SET {', '.join(sets)} WHERE id = ?", (*params, prompt["id"]))
+        db.execute(f"UPDATE prompts SET {', '.join(sets)} WHERE id = ?", (*params, prompt["id"]))
     return get_prompt(prompt["id"])
 
 
 def delete_prompt(prompt_id) -> bool:
-    with closing(connect()) as conn, conn:
-        return conn.execute("DELETE FROM prompts WHERE id = ?", (int(prompt_id),)).rowcount > 0
+    return db.execute("DELETE FROM prompts WHERE id = ?", (int(prompt_id),)).rowcount > 0
 
 
 _init()

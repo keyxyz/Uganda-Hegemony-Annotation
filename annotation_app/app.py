@@ -12,9 +12,10 @@ from collections import Counter, defaultdict
 from datetime import datetime
 from functools import wraps
 
-from flask import Flask, Response, abort, g, jsonify, request, send_from_directory, session
+from flask import Flask, Response, g, jsonify, request, send_from_directory, session
 from werkzeug.middleware.proxy_fix import ProxyFix
 
+import db
 import prompts_store
 import users_store
 from annotation_db import delete_records, get_record, load_annotation_records, save_record
@@ -79,6 +80,12 @@ class ApiError(Exception):
 @app.errorhandler(ApiError)
 def _handle_api_error(e):
     return jsonify({"error": e.message}), e.status
+
+
+@app.errorhandler(db.DatabaseError)
+def _handle_db_error(e):
+    print(f"❌ Database error: {e}")
+    return jsonify({"error": "A database error occurred. Please try again."}), 503
 
 
 @app.errorhandler(ValueError)

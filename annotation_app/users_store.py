@@ -1,5 +1,5 @@
 """
-User accounts (admins and annotators), stored in the same SQLite file as annotations.
+User accounts (admins and annotators), stored in the Turso database (see db.py).
 
 Admins create annotator accounts; there is no self-signup. Annotators complete their
 demographic profile on first login. An initial admin (ADMIN_USERNAME / ADMIN_PASSWORD
@@ -8,13 +8,11 @@ environment variables) is created on startup if no admin account exists yet.
 
 import json
 import re
-import sqlite3
-from contextlib import closing
 
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from annotation_db import connect
-from config import BASE_DIR, KEYS, PROFILE_FIELDS, REGIONS
+import db
+from config import KEYS, PROFILE_FIELDS, REGIONS
 from storage import now_iso
 
 ROLES = ("admin", "annotator")
@@ -23,67 +21,34 @@ MIN_PASSWORD_LENGTH = 8
 
 
 def _init():
-    with closing(connect()) as conn, conn:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS users (
-                username TEXT PRIMARY KEY COLLATE NOCASE,
-                password_hash TEXT NOT NULL,
-                role TEXT NOT NULL DEFAULT 'annotator',
-                region TEXT,
-                onboarded INTEGER NOT NULL DEFAULT 1,
-                active INTEGER NOT NULL DEFAULT 1,
-                must_change_password INTEGER NOT NULL DEFAULT 1,
-                profile_json TEXT,
-                profile_completed_at TEXT,
-                created_at TEXT NOT NULL,
-                created_by TEXT,
-                last_login_at TEXT
-            )
-            """
+    db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS users (
+            username TEXT PRIMARY KEY COLLATE NOCASE,
+            password_hash TEXT NOT NULL,
+            role TEXT NOT NULL DEFAULT 'annotator',
+            region TEXT,
+            onboarded INTEGER NOT NULL DEFAULT 1,
+            active INTEGER NOT NULL DEFAULT 1,
+            must_change_password INTEGER NOT NULL DEFAULT 1,
+            profile_json TEXT,
+            profile_completed_at TEXT,
+            created_at TEXT NOT NULL,
+            created_by TEXT,
+            last_login_at TEXT
         )
-        has_admin = conn.execute("SELECT 1 FROM users WHERE role = 'admin' LIMIT 1").fetchone()
-        if not has_admin and KEYS.get("ADMIN_USERNAME") and KEYS.get("ADMIN_PASSWORD_HASH"):
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO users
-                    (username, password_hash, role, region, onboarded, must_change_password, created_at, created_by)
-                VALUES (?, ?, 'admin', NULL, 1, 0, ?, 'bootstrap')
-                """,
-                (KEYS["ADMIN_USERNAME"], KEYS["ADMIN_PASSWORD_HASH"], now_iso()),
-            )
-    _import_legacy_annotators()
-
-
-def _import_legacy_annotators():
-    """One-time import of self-signup accounts from the old annotators.json file(s)."""
-    for path in (BASE_DIR / "annotators.json", BASE_DIR.parent / "annotators.json"):
-        if not path.exists():
-            continue
-        try:
-            legacy = json.loads(path.read_text(encoding="utf-8")) or []
-        except (OSError, json.JSONDecodeError):
-            continue
-        with closing(connect()) as conn, conn:
-            for u in legacy:
-                if not u.get("username") or not u.get("password"):
-                    continue
-                profile = {f: u.get(f, "") for f in PROFILE_FIELDS}
-                complete = all(str(v).strip() for v in profile.values())
-                conn.execute(
-                    """
-                    INSERT OR IGNORE INTO users
-                        (username, password_hash, role, region, onboarded, must_change_password,
-                         profile_json, profile_completed_at, created_at, created_by)
-                    VALUES (?, ?, 'annotator', ?, 1, 0, ?, ?, ?, 'annotators.json')
-                    """,
-                    (u["username"], u["password"],
-                     u.get("region") if u.get("region") in REGIONS else None,
-                     json.dumps(profile, ensure_ascii=False),
-                     u.get("created_at") if complete else None,
-                     u.get("created_at") or now_iso()),
-                )
-        path.rename(path.with_suffix(".json.imported"))
+        """
+    )
+    has_admin = db.query_one("SELECT 1 AS x FROM users WHERE role = 'admin' LIMIT 1")
+    if not has_admin and KEYS.get("ADMIN_USERNAME") and KEYS.get("ADMIN_PASSWORD_HASH"):
+        db.execute(
+            """
+            INSERT OR IGNORE INTO users
+                (username, password_hash, role, region, onboarded, must_change_password, created_at, created_by)
+            VALUES (?, ?, 'admin', NULL, 1, 0, ?, 'bootstrap')
+            """,
+            (KEYS["ADMIN_USERNAME"], KEYS["ADMIN_PASSWORD_HASH"], now_iso()),
+        )
 
 
 def _row_to_user(row) -> dict:
@@ -99,23 +64,18 @@ def _row_to_user(row) -> dict:
 
 
 def get_user(username: str):
-    with closing(connect()) as conn:
-        row = conn.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
-    return _row_to_user(row)
+    return _row_to_user(db.query_one("SELECT * FROM users WHERE username = ?", (username,)))
 
 
 def list_users() -> list:
-    with closing(connect()) as conn:
-        rows = conn.execute("SELECT * FROM users ORDER BY role, username COLLATE NOCASE").fetchall()
-    return [_row_to_user(r) for r in rows]
+    return [_row_to_user(r) for r in db.query("SELECT * FROM users ORDER BY role, username COLLATE NOCASE")]
 
 
 def authenticate(username: str, password: str):
-    with closing(connect()) as conn, conn:
-        row = conn.execute("SELECT * FROM users WHERE username = ?", (username.strip(),)).fetchone()
-        if not row or not row["active"] or not check_password_hash(row["password_hash"], password):
-            return None
-        conn.execute("UPDATE users SET last_login_at = ? WHERE username = ?", (now_iso(), row["username"]))
+    row = db.query_one("SELECT * FROM users WHERE username = ?", (username.strip(),))
+    if not row or not row["active"] or not check_password_hash(row["password_hash"], password):
+        return None
+    db.execute("UPDATE users SET last_login_at = ? WHERE username = ?", (now_iso(), row["username"]))
     return get_user(row["username"])
 
 
@@ -140,17 +100,16 @@ def create_user(username, password, role, region, onboarded, created_by) -> dict
     _validate_region(role, region)
     _validate_password(password)
     try:
-        with closing(connect()) as conn, conn:
-            conn.execute(
-                """
-                INSERT INTO users
-                    (username, password_hash, role, region, onboarded, must_change_password, created_at, created_by)
-                VALUES (?, ?, ?, ?, ?, 1, ?, ?)
-                """,
-                (username, generate_password_hash(password), role, region or None,
-                 int(bool(onboarded)), now_iso(), created_by),
-            )
-    except sqlite3.IntegrityError:
+        db.execute(
+            """
+            INSERT INTO users
+                (username, password_hash, role, region, onboarded, must_change_password, created_at, created_by)
+            VALUES (?, ?, ?, ?, ?, 1, ?, ?)
+            """,
+            (username, generate_password_hash(password), role, region or None,
+             int(bool(onboarded)), now_iso(), created_by),
+        )
+    except db.IntegrityError:
         raise ValueError("That username is already taken.")
     return get_user(username)
 
@@ -178,22 +137,19 @@ def update_user(username, *, region=None, role=None, onboarded=None, active=None
         sets += ["password_hash = ?", "must_change_password = 1"]
         params.append(generate_password_hash(password))
     if sets:
-        with closing(connect()) as conn, conn:
-            conn.execute(f"UPDATE users SET {', '.join(sets)} WHERE username = ?", (*params, user["username"]))
+        db.execute(f"UPDATE users SET {', '.join(sets)} WHERE username = ?", (*params, user["username"]))
     return get_user(user["username"])
 
 
 def change_own_password(username, current_password, new_password):
-    with closing(connect()) as conn:
-        row = conn.execute("SELECT password_hash FROM users WHERE username = ?", (username,)).fetchone()
+    row = db.query_one("SELECT password_hash FROM users WHERE username = ?", (username,))
     if not row or not check_password_hash(row["password_hash"], current_password or ""):
         raise ValueError("Current password is incorrect.")
     _validate_password(new_password)
-    with closing(connect()) as conn, conn:
-        conn.execute(
-            "UPDATE users SET password_hash = ?, must_change_password = 0 WHERE username = ?",
-            (generate_password_hash(new_password), username),
-        )
+    db.execute(
+        "UPDATE users SET password_hash = ?, must_change_password = 0 WHERE username = ?",
+        (generate_password_hash(new_password), username),
+    )
 
 
 def save_profile(username, profile: dict) -> dict:
@@ -205,23 +161,19 @@ def save_profile(username, profile: dict) -> dict:
         if options and value not in options:
             raise ValueError(f"Invalid value for {label}.")
         clean[field] = value[:200]
-    with closing(connect()) as conn, conn:
-        conn.execute(
-            "UPDATE users SET profile_json = ?, profile_completed_at = COALESCE(profile_completed_at, ?) WHERE username = ?",
-            (json.dumps(clean, ensure_ascii=False), now_iso(), username),
-        )
+    db.execute(
+        "UPDATE users SET profile_json = ?, profile_completed_at = COALESCE(profile_completed_at, ?) WHERE username = ?",
+        (json.dumps(clean, ensure_ascii=False), now_iso(), username),
+    )
     return get_user(username)
 
 
 def delete_user(username):
-    with closing(connect()) as conn, conn:
-        cur = conn.execute("DELETE FROM users WHERE username = ?", (username,))
-        return cur.rowcount > 0
+    return db.execute("DELETE FROM users WHERE username = ?", (username,)).rowcount > 0
 
 
 def count_admins() -> int:
-    with closing(connect()) as conn:
-        return conn.execute("SELECT COUNT(*) FROM users WHERE role = 'admin' AND active = 1").fetchone()[0]
+    return db.query_one("SELECT COUNT(*) AS n FROM users WHERE role = 'admin' AND active = 1")["n"]
 
 
 _init()
