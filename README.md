@@ -1,6 +1,6 @@
 # Cultural Hegemony Annotation Portal (Uganda)
 
-A web app for studying **Ugandan cultural hegemony in LLM outputs**. Annotators write a prompt pair, generate responses from two open models, tag hegemonic framings across eight axes, and write a corrective ground-truth response. An admin reviews each annotation, and onboarded annotators peer-review each other's accepted work.
+A web app for studying **Ugandan cultural hegemony in LLM outputs**. Admins publish prompt pairs to a prompt bank; annotators pick a prompt, generate responses from two open models, tag hegemonic framings across eight axes, and write a corrective ground-truth response. An admin reviews each annotation, and onboarded annotators peer-review each other's accepted work.
 
 - **Backend:** Flask JSON API (`annotation_app/`), SQLite storage, models via Groq.
 - **Frontend:** React + TypeScript + Vite + Tailwind CSS + shadcn/ui (`frontend/`), built around the shadcn Sidebar.
@@ -43,15 +43,14 @@ Open **http://localhost:5173** and log in as `admin` / `admin`. Then:
   "FLASK_SECRET_KEY": "a-long-random-string",
   "ADMIN_USERNAME": "admin",
   "ADMIN_PASSWORD_HASH": "werkzeug-hash-of-the-initial-admin-password",
-  "GROQ_API_KEY": "gsk_...",
-  "OPENAI_API_KEY": "sk-or-... (optional; OpenRouter key for the prompt-similarity check)"
+  "GROQ_API_KEY": "gsk_..."
 }
 ```
 
 - **Secret key:** generate one with `python -c "import secrets; print(secrets.token_hex(32))"`.
 - **Admin password hash:** generate one with `python -c "from werkzeug.security import generate_password_hash as g; print(g('your-password'))"`.
 - **Initial admin:** `ADMIN_USERNAME` / `ADMIN_PASSWORD_HASH` create the first admin account the first time the app starts. Every other account is created in the app.
-- **Without the file:** local dev keys are used instead (admin `admin` / `admin`, overridable with `ADMIN_USERNAME`, `ADMIN_PASSWORD`, `GROQ_API_KEY`, `OPENROUTER_API_KEY` and `FLASK_SECRET_KEY` environment variables).
+- **Without the file:** local dev keys are used instead (admin `admin` / `admin`, overridable with `ADMIN_USERNAME`, `ADMIN_PASSWORD`, `GROQ_API_KEY` and `FLASK_SECRET_KEY` environment variables).
 
 ### `annotation_app/config.py`
 
@@ -64,7 +63,6 @@ Open **http://localhost:5173** and log in as `admin` / `admin`. Then:
 | `PROFILE_FIELDS` | Demographic questions asked on first login. |
 | `RESOURCE_LINKS` | External links in the sidebar (guidelines, training video, timesheet). |
 | `PEER_REVIEW_ASSIGNMENT_CONFIGS` | Peer-review groups per region: which annotators review each other and how many annotations each contributes (see below). |
-| `PROMPT_SIMILARITY_ENABLED` | Duplicate-prompt check (off by default; needs an OpenRouter key). |
 | `EXAMPLE_ANNOTATION_IDS` | Pin specific annotations on the *Examples* page. |
 
 ---
@@ -73,12 +71,13 @@ Open **http://localhost:5173** and log in as `admin` / `admin`. Then:
 
 | Role | Can do |
 |---|---|
-| **Annotator** | Create and edit their own annotations, keep prompt notes, and see expert feedback. If **onboarded**, they also peer-review assigned annotations. |
-| **Admin** | Everything above, plus the dashboard, all annotations (filter, export, delete), expert review (accept / needs changes / reject) and user management. |
+| **Annotator** | Annotate prompts from the prompt bank (each prompt once), edit their own annotations and see expert feedback. If **onboarded**, they also peer-review assigned annotations. |
+| **Admin** | Everything above, plus the prompt bank, the dashboard, all annotations (filter, export, delete), expert review (accept / needs changes / reject) and user management. |
 
-1. **Annotate.** The steps are Prompts, then each model, then Ground truth, then Review. Annotations autosave and can be resumed from *My annotations*.
-2. **Expert review.** An admin opens the annotation and gives a decision with comments. On *Needs changes*, the annotator edits the annotation and marks the feedback as addressed.
-3. **Peer review.** For each region listed in `PEER_REVIEW_ASSIGNMENT_CONFIGS`, a seeded sample of each listed annotator's *accepted* work is split among the other listed annotators. Assignments are saved to `inter_annotator_review_assignments.json`, so they stay stable. Once an annotation has a peer review it can no longer be edited, unless an admin marks it *Needs changes*.
+1. **Publish prompts.** In *Prompt bank*, the admin adds base + identity-primed prompt pairs, one at a time or by CSV import (columns `base_prompt`, `identity_prompt`, optional `notes` and `max_annotations`). Every active prompt is visible to every annotator. Each annotator can annotate a prompt once; an optional cap limits how many annotators take it. A prompt's text is locked once it has annotations, and a prompt with annotations can be deactivated but not deleted.
+2. **Annotate.** The annotator picks a prompt under *Prompts*. The prompt pair is read-only; the steps are each model, then Ground truth, then Review. Annotations autosave and can be resumed from *My annotations*.
+3. **Expert review.** An admin opens the annotation and gives a decision with comments. On *Needs changes*, the annotator edits the annotation and marks the feedback as addressed.
+4. **Peer review.** For each region listed in `PEER_REVIEW_ASSIGNMENT_CONFIGS`, a seeded sample of each listed annotator's *accepted* work is split among the other listed annotators. Assignments are saved to `inter_annotator_review_assignments.json`, so they stay stable. Once an annotation has a peer review it can no longer be edited, unless an admin marks it *Needs changes*.
 
 ```python
 PEER_REVIEW_ASSIGNMENT_CONFIGS = {
@@ -96,7 +95,7 @@ PEER_REVIEW_ASSIGNMENT_CONFIGS = {
 
 | What | Where |
 |---|---|
-| Annotations, users, notes | `annotation_app/data/annotations.db` (SQLite; set `ANNOTATIONS_DB_PATH` to move it) |
+| Annotations, users, prompt bank | `annotation_app/data/annotations.db` (SQLite; set `ANNOTATIONS_DB_PATH` to move it) |
 | Peer reviews | `annotation_app/data/iaa_reviews.db` (`IAA_DB_PATH`) |
 | Peer-review assignments | `annotation_app/inter_annotator_review_assignments.json` |
 
@@ -119,9 +118,8 @@ annotation_app/
   storage.py           Record normalisation + CSV flattening
   peer_review.py       Peer-review access, assignment sampling, answer validation
   iaa_store.py         Peer-review storage
-  notes_store.py       Prompt notes
+  prompts_store.py     Prompt bank (admin-written prompt pairs)
   llm.py               Groq chat completions
-  prompt_similarity.py Optional duplicate-prompt check (OpenRouter embeddings)
 frontend/
   src/routes/          One file per page
   src/components/      App shell (sidebar, layout), shared and page-specific components
@@ -136,8 +134,8 @@ frontend/
 |---|---|
 | Auth | `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me`, `PUT /api/me/password`, `PUT /api/me/profile` |
 | Config | `GET /api/config` |
-| Annotations | `GET/POST /api/annotations`, `GET/PUT /api/annotations/<id>`, `POST /api/generate/<model>`, `GET /api/examples` |
-| Notes | `GET/POST /api/notes`, `DELETE /api/notes/<id>` |
+| Annotations | `GET /api/annotations`, `POST /api/annotations` (`{prompt_id, ...}`), `GET/PUT /api/annotations/<id>`, `POST /api/generate/<model>`, `GET /api/examples` |
+| Prompts | `GET /api/prompts`, `GET /api/prompts/<id>`, `GET/POST /api/admin/prompts`, `PATCH/DELETE /api/admin/prompts/<id>` |
 | Peer review | `GET /api/peer-review`, `GET/POST /api/peer-review/<id>` |
 | Admin | `GET /api/admin/stats`, `GET /api/admin/annotations` (+ `.csv`), `PUT /api/admin/annotations/<id>/review`, `POST /api/admin/annotations/delete`, `GET /api/admin/peer-reviews.csv`, `GET/POST /api/admin/users`, `PATCH/DELETE /api/admin/users/<username>` |
 

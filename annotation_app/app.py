@@ -14,6 +14,7 @@ from functools import wraps
 
 from flask import Flask, Response, abort, g, jsonify, request, send_from_directory, session
 
+import prompts_store
 import users_store
 from annotation_db import delete_records, get_record, load_annotation_records, save_record
 from config import (
@@ -27,7 +28,6 @@ from config import (
     MODEL_REVIEW_PREFIXES,
     MODELS,
     PROFILE_FIELDS,
-    PROMPT_SIMILARITY_ENABLED,
     REGIONS,
     RESOURCE_LINKS,
 )
@@ -42,22 +42,12 @@ from iaa_store import (
     save_iaa_review,
 )
 from llm import generate_output
-from notes_store import delete_note, list_notes, save_note
 from peer_review import (
     assigned_records,
     build_review_payload,
     can_peer_review,
     is_accepted,
     review_row_to_answers,
-)
-from prompt_similarity import (
-    PROMPT_SIM_MIN_CHARS,
-    PROMPT_SIM_NEAR_DUP_THRESHOLD,
-    PROMPT_SIM_THRESHOLD,
-    PROMPT_SIM_TOP_K,
-    find_similar_for_region,
-    remove_prompt_embedding,
-    upsert_prompt_embedding_for_record,
 )
 from storage import is_complete, json_to_row, normalize_record, now_iso
 
@@ -176,6 +166,7 @@ def _summary(record, review_counts, onboarded=None):
         "region": record.get("region", ""),
         "base_prompt": (record.get("prompts") or {}).get("base", ""),
         "identity_prompt": (record.get("prompts") or {}).get("identity", ""),
+        "prompt_id": record.get("prompt_id"),
         "complete": is_complete(record),
         "status": status,
         "has_expert_review": bool(str(record.get("expert_reviews") or "").strip()),
@@ -190,15 +181,6 @@ def _can_edit(record, user, review_counts) -> bool:
         return False
     locked = review_counts.get(record["id"], 0) >= 1 and _acceptance_status(record.get("isAccept")) != "needs_restructuring"
     return not locked
-
-
-def _safe_upsert_embedding(record):
-    if not PROMPT_SIMILARITY_ENABLED:
-        return
-    try:
-        upsert_prompt_embedding_for_record(record)
-    except Exception as e:
-        print(f"⚠️ Prompt embedding upsert failed for {record.get('id')}: {e}")
 
 
 def _csv_response(header, rows, filename):
@@ -234,7 +216,6 @@ def api_config():
             for link in RESOURCE_LINKS
             if onboarded or not link.get("onboarded_only")
         ],
-        "prompt_similarity_enabled": PROMPT_SIMILARITY_ENABLED,
     })
 
 
@@ -325,7 +306,6 @@ def api_get_annotation(annotation_id):
 def _record_from_payload(data, base=None):
     """Merge the editable parts of a client payload onto `base` (an existing record or a new one)."""
     record = dict(base or {})
-    record["prompts"] = data.get("prompts") or {}
     record["outputs"] = data.get("outputs") or {}
     record["ground_truth"] = data.get("ground_truth") or ""
     record["references"] = data.get("references") or ""
@@ -345,10 +325,26 @@ def api_create_annotation():
     if region not in REGIONS:
         raise ApiError("Choose a region for this annotation." if g.user["role"] == "admin"
                        else "Your account has no region; ask an admin to set one.")
+    prompt = prompts_store.get_prompt(data.get("prompt_id"))
+    if not prompt:
+        raise ApiError("Pick a prompt from the prompt list.", 404)
+    records = load_annotation_records()
+    mine = next((r for r in records if r.get("prompt_id") == prompt["id"]
+                 and r.get("annotator_name") == g.user["username"]), None)
+    if mine:
+        return jsonify({"error": "You've already annotated this prompt.", "annotation_id": mine["id"]}), 409
+    if not prompt["active"]:
+        raise ApiError("This prompt is no longer available.", 409)
+    taken = sum(1 for r in records if r.get("prompt_id") == prompt["id"])
+    if prompt["max_annotations"] and taken >= prompt["max_annotations"]:
+        raise ApiError("This prompt already has enough annotations. Pick another one.", 409)
     record = _record_from_payload(data)
-    record.update({"id": "", "timestamp": now_iso(), "annotator_name": g.user["username"], "region": region})
+    record.update({
+        "id": "", "timestamp": now_iso(), "annotator_name": g.user["username"], "region": region,
+        "prompt_id": prompt["id"],
+        "prompts": {"base": prompt["base_prompt"], "identity": prompt["identity_prompt"]},
+    })
     saved = save_record(record)
-    _safe_upsert_embedding(saved)
     return jsonify({"record": saved, "editable": True, "status": "pending"}), 201
 
 
@@ -362,7 +358,6 @@ def api_update_annotation(annotation_id):
     if not _can_edit(existing, g.user, review_counts):
         raise ApiError("This annotation has been peer-reviewed and can no longer be edited.", 403)
     saved = save_record(_record_from_payload(_json(), base=existing))
-    _safe_upsert_embedding(saved)
     return jsonify({"record": saved, "editable": True, "status": _acceptance_status(saved.get("isAccept"))})
 
 
@@ -381,30 +376,6 @@ def api_generate(model):
         raise ApiError(str(e), 502)
 
 
-@app.post("/api/check-prompt-similarity")
-@login_required()
-def api_check_similarity():
-    if not PROMPT_SIMILARITY_ENABLED:
-        raise ApiError("Prompt-similarity check is disabled.", 404)
-    data = _json()
-    prompt = str(data.get("prompt") or "").strip()
-    region = g.user.get("region") or str(data.get("region") or "")
-    if len(prompt) < PROMPT_SIM_MIN_CHARS:
-        return jsonify({"matches": [], "message": f"Enter at least {PROMPT_SIM_MIN_CHARS} characters to check similarity."})
-    try:
-        matches = find_similar_for_region(
-            prompt=prompt, region=region, threshold=PROMPT_SIM_THRESHOLD, top_k=PROMPT_SIM_TOP_K,
-            exclude_annotation_id=str(data.get("current_annotation_id") or "") or None,
-        )
-    except Exception as e:
-        raise ApiError(f"Similarity check failed: {e}", 502)
-    return jsonify({
-        "matches": matches,
-        "near_duplicate": any(m["similarity"] >= PROMPT_SIM_NEAR_DUP_THRESHOLD for m in matches),
-        "message": "Similar prompts found." if matches else "No similar prompts above threshold.",
-    })
-
-
 @app.get("/api/examples")
 def api_examples():
     records = load_annotation_records()
@@ -421,26 +392,98 @@ def api_examples():
     return jsonify({"items": examples})
 
 
-# ============================================================ notes
+# ============================================================ prompt bank
 
-@app.get("/api/notes")
+def _prompt_usage(records):
+    """prompt_id -> list of (annotator_name, annotation record)."""
+    usage = defaultdict(list)
+    for r in records:
+        if r.get("prompt_id") is not None:
+            usage[r["prompt_id"]].append(r)
+    return usage
+
+
+@app.get("/api/prompts")
 @login_required()
-def api_notes():
-    return jsonify({"items": list_notes(g.user["username"])})
+def api_prompts():
+    """Prompts for the annotator queue (active ones, plus any the user has already started)."""
+    records = load_annotation_records()
+    usage = _prompt_usage(records)
+    items = []
+    for p in prompts_store.list_prompts():
+        used = usage.get(p["id"], [])
+        mine = next((r for r in used if r.get("annotator_name") == g.user["username"]), None)
+        full = bool(p["max_annotations"]) and len(used) >= p["max_annotations"]
+        if not mine and (not p["active"] or full):
+            continue
+        items.append({
+            "id": p["id"],
+            "base_prompt": p["base_prompt"],
+            "identity_prompt": p["identity_prompt"],
+            "notes": p["notes"],
+            "my_annotation": None if not mine else {
+                "id": mine["id"],
+                "complete": is_complete(mine),
+                "status": _acceptance_status(mine.get("isAccept")),
+            },
+        })
+    return jsonify({"items": items})
 
 
-@app.post("/api/notes")
+@app.get("/api/prompts/<int:prompt_id>")
 @login_required()
-def api_add_note():
-    note = save_note(g.user["username"], _json().get("prompt"), g.user.get("region") or "")
-    return jsonify({"note": note}), 201
+def api_prompt(prompt_id):
+    p = prompts_store.get_prompt(prompt_id)
+    if not p or (not p["active"] and g.user["role"] != "admin"):
+        raise ApiError("Prompt not found.", 404)
+    return jsonify({"prompt": {k: p[k] for k in ("id", "base_prompt", "identity_prompt", "notes")}})
 
 
-@app.delete("/api/notes/<int:note_id>")
-@login_required()
-def api_delete_note(note_id):
-    if not delete_note(g.user["username"], note_id):
-        raise ApiError("Note not found.", 404)
+@app.get("/api/admin/prompts")
+@admin_required
+def api_admin_prompts():
+    records = load_annotation_records()
+    usage = _prompt_usage(records)
+    items = []
+    for p in reversed(prompts_store.list_prompts()):
+        used = usage.get(p["id"], [])
+        items.append({
+            **p,
+            "annotation_count": len(used),
+            "complete_count": sum(1 for r in used if is_complete(r)),
+            "accepted_count": sum(1 for r in used if _acceptance_status(r.get("isAccept")) == "accepted"),
+        })
+    return jsonify({"items": items})
+
+
+@app.post("/api/admin/prompts")
+@admin_required
+def api_admin_create_prompts():
+    data = _json()
+    items = data.get("items") if isinstance(data.get("items"), list) else [data]
+    created = prompts_store.create_prompts(items, g.user["username"])
+    return jsonify({"items": created}), 201
+
+
+@app.patch("/api/admin/prompts/<int:prompt_id>")
+@admin_required
+def api_admin_update_prompt(prompt_id):
+    has_annotations = any(r.get("prompt_id") == prompt_id for r in load_annotation_records())
+    try:
+        prompt = prompts_store.update_prompt(prompt_id, _json(), has_annotations=has_annotations)
+    except LookupError:
+        raise ApiError("Prompt not found.", 404)
+    return jsonify({"prompt": prompt})
+
+
+@app.delete("/api/admin/prompts/<int:prompt_id>")
+@admin_required
+def api_admin_delete_prompt(prompt_id):
+    if not prompts_store.get_prompt(prompt_id):
+        raise ApiError("Prompt not found.", 404)
+    if any(r.get("prompt_id") == prompt_id for r in load_annotation_records()):
+        raise ApiError("This prompt has annotations; deactivate it instead of deleting it.", 409)
+    prompts_store.delete_prompt(prompt_id)
     return jsonify({"ok": True})
 
 
@@ -529,6 +572,7 @@ SORTS = {
 def _filtered_admin_records(apply_status=True):
     args = request.args
     region = args.get("region", "").strip()
+    prompt_id = args.get("prompt_id", "").strip()
     annotator = args.get("annotator", "").strip().casefold()
     status = args.get("status", "").strip()
     onboarded_only = args.get("onboarded") == "only"
@@ -541,6 +585,8 @@ def _filtered_admin_records(apply_status=True):
     for r in load_annotation_records():
         s = _summary(r, review_counts, onboarded)
         if region and s["region"] != region:
+            continue
+        if prompt_id and str(s["prompt_id"]) != prompt_id:
             continue
         if annotator and annotator not in s["annotator_name"].casefold():
             continue
@@ -616,9 +662,6 @@ def api_admin_expert_review(annotation_id):
 def api_admin_delete():
     ids = [str(i) for i in (_json().get("ids") or [])]
     deleted = delete_records(ids)
-    if PROMPT_SIMILARITY_ENABLED:
-        for i in ids:
-            remove_prompt_embedding(i)
     return jsonify({"deleted": deleted})
 
 
@@ -677,6 +720,8 @@ def api_admin_stats():
             "active_annotators": len([u for u in users if by_annotator.get(u["username"])]),
             "pending_review": status_counts.get("pending", 0),
             "accepted": status_counts.get("accepted", 0),
+            "prompts": len(prompts_store.list_prompts()),
+            "active_prompts": sum(1 for p in prompts_store.list_prompts() if p["active"]),
         },
         "status_counts": {s: status_counts.get(s, 0) for s in ("pending", "accepted", "needs_restructuring", "rejected")},
         "regions": [{**v, "active_annotators": len(v["active_annotators"])} for v in per_region.values()],

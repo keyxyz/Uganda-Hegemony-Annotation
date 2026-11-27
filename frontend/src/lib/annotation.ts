@@ -1,8 +1,9 @@
-import type { AnnotationRecord, AppConfig, Kind, OutputBlock } from "@/lib/types"
+import type { AnnotationRecord, AppConfig, Kind, OutputBlock, Prompt } from "@/lib/types"
 import { KINDS } from "@/lib/types"
 
 /** The editable part of an annotation, as sent to the API. */
 export interface Draft {
+  prompt_id: number | null
   prompts: { base: string; identity: string }
   outputs: Record<string, Record<Kind, OutputBlock>>
   ground_truth: string
@@ -19,9 +20,10 @@ export function emptyBlock(config: AppConfig): OutputBlock {
   }
 }
 
-export function emptyDraft(config: AppConfig, basePrompt = ""): Draft {
+export function emptyDraft(config: AppConfig, prompt?: Prompt): Draft {
   return {
-    prompts: { base: basePrompt, identity: "" },
+    prompt_id: prompt?.id ?? null,
+    prompts: { base: prompt?.base_prompt ?? "", identity: prompt?.identity_prompt ?? "" },
     outputs: Object.fromEntries(
       config.models.map((m) => [m.key, { base: emptyBlock(config), identity: emptyBlock(config) }]),
     ),
@@ -33,6 +35,7 @@ export function emptyDraft(config: AppConfig, basePrompt = ""): Draft {
 
 export function draftFromRecord(config: AppConfig, record: AnnotationRecord): Draft {
   const draft = emptyDraft(config)
+  draft.prompt_id = record.prompt_id
   draft.prompts = { ...record.prompts }
   for (const m of config.models) {
     for (const k of KINDS) {
@@ -61,10 +64,7 @@ export interface Check {
 
 /** Everything the annotator should finish. "warning" checks don't block completion. */
 export function draftChecks(config: AppConfig, draft: Draft): Check[] {
-  const checks: Check[] = [
-    { id: "base", label: "Base prompt written", ok: !!draft.prompts.base.trim() },
-    { id: "identity", label: "Identity-primed prompt written", ok: !!draft.prompts.identity.trim() },
-  ]
+  const checks: Check[] = []
   for (const m of config.models) {
     for (const k of KINDS) {
       const block = draft.outputs[m.key][k]

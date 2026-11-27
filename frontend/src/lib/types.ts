@@ -24,6 +24,7 @@ export interface AnnotationRecord {
   timestamp: string
   annotator_name: string
   region: string
+  prompt_id: number | null
   prompts: { base: string; identity: string }
   outputs: Record<string, Record<Kind, OutputBlock>>
   ground_truth: string
@@ -40,6 +41,7 @@ export interface AnnotationSummary {
   region: string
   base_prompt: string
   identity_prompt: string
+  prompt_id: number | null
   complete: boolean
   status: Status
   has_expert_review: boolean
@@ -55,7 +57,6 @@ export interface AppConfig {
   models: { key: string; label: string; review_prefix: string }[]
   profile_fields: { key: string; label: string; options: string[] }[]
   resource_links: { label: string; url: string }[]
-  prompt_similarity_enabled: boolean
 }
 
 export type Role = "admin" | "annotator"
@@ -81,9 +82,27 @@ export interface Me extends User {
   onboarding_done: boolean
 }
 
-export interface Note {
+/** A prompt pair from the admin-managed prompt bank. */
+export interface Prompt {
   id: number
-  prompt: string
-  region: string
+  base_prompt: string
+  identity_prompt: string
+  notes: string
+}
+
+/** A prompt as listed in an annotator's queue. */
+export interface QueuePrompt extends Prompt {
+  my_annotation: { id: string; complete: boolean; status: Status } | null
+}
+
+/** A prompt as listed on the admin Prompts page. */
+export interface AdminPrompt extends Prompt {
+  active: boolean
+  max_annotations: number | null
   created_at: string
+  created_by: string | null
+  updated_at: string | null
+  annotation_count: number
+  complete_count: number
+  accepted_count: number
 }

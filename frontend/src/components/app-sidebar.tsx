@@ -9,7 +9,8 @@ import {
   LogOutIcon,
   MonitorIcon,
   MoonIcon,
-  NotebookPenIcon,
+  ListTodoIcon,
+  MessageSquareTextIcon,
   SparklesIcon,
   SquarePenIcon,
   SunIcon,
@@ -62,7 +63,7 @@ interface NavItem {
 function isActive(pathname: string, item: NavItem) {
   if (pathname === item.to) return true
   if (!item.exact && pathname.startsWith(`${item.to}/`)) return true
-  // Extra prefixes (e.g. "/annotate" marks "My annotations" active for /annotate/<id>, not /annotate).
+  // Extra prefixes (e.g. "/annotate" marks "My annotations" active while editing /annotate/<id>).
   return (item.match ?? []).some((p) => pathname.startsWith(`${p}/`))
 }
 
@@ -93,15 +94,15 @@ export function AppSidebar() {
   const { data: config } = useConfig()
 
   const workspace: NavItem[] = [
-    { title: "New annotation", to: "/annotate", icon: SquarePenIcon, exact: true },
+    { title: "Prompts", to: "/prompts", icon: ListTodoIcon },
     { title: "My annotations", to: "/annotations", icon: FilesIcon, match: ["/annotate"] },
-    { title: "Notes", to: "/notes", icon: NotebookPenIcon },
   ]
   if (me?.can_peer_review) {
     workspace.push({ title: "Peer review", to: "/peer-review", icon: ClipboardCheckIcon })
   }
   const admin: NavItem[] = [
     { title: "Dashboard", to: "/admin", icon: LayoutDashboardIcon, exact: true },
+    { title: "Prompt bank", to: "/admin/prompts", icon: MessageSquareTextIcon },
     { title: "All annotations", to: "/admin/annotations", icon: LibraryIcon },
     { title: "Users", to: "/admin/users", icon: UsersIcon },
   ]

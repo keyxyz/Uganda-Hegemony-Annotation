@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react"
 import { useQuery } from "@tanstack/react-query"
-import { ArrowRightIcon, EyeIcon, FilesIcon, PencilIcon, PlusIcon, SearchIcon } from "lucide-react"
+import { ArrowRightIcon, EyeIcon, FilesIcon, PencilIcon, ListTodoIcon, SearchIcon } from "lucide-react"
 import { Link, useNavigate } from "react-router"
 
 import { EmptyState, ErrorState, LoadingState, PageHeader, StatusBadge } from "@/components/common"
@@ -59,9 +59,9 @@ export default function MyAnnotationsPage() {
         description="Everything you've started. Annotations save automatically as you work."
         actions={
           <Button asChild>
-            <Link to="/annotate">
-              <PlusIcon />
-              New annotation
+            <Link to="/prompts">
+              <ListTodoIcon />
+              Browse prompts
             </Link>
           </Button>
         }
@@ -75,11 +75,11 @@ export default function MyAnnotationsPage() {
         <EmptyState
           icon={FilesIcon}
           title="No annotations yet"
-          description="Start with a prompt about life in your region. You'll generate model responses, tag hegemony and write a ground truth."
+          description="Pick a prompt from the prompt list. You'll generate model responses, tag hegemony and write a ground truth."
           action={
             <Button asChild>
-              <Link to="/annotate">
-                Start your first annotation
+              <Link to="/prompts">
+                Choose a prompt
                 <ArrowRightIcon />
               </Link>
             </Button>

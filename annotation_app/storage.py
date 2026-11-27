@@ -4,6 +4,7 @@ Annotation record shape, normalisation and CSV flattening.
 A record looks like:
 {
   "id", "timestamp", "annotator_name", "region",
+  "prompt_id": int | None   (the prompt-bank entry this annotation answers),
   "prompts": {"base": str, "identity": str},
   "outputs": {model_key: {"base"|"identity": {
       "text": str, "hallucination": "yes"|"no",
@@ -31,6 +32,13 @@ def _text(value) -> str:
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
+
+
+def _prompt_id(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def normalize_output(block) -> dict:
@@ -61,6 +69,7 @@ def normalize_record(record: dict) -> dict:
         "timestamp": _text(record.get("timestamp")) or now_iso(),
         "annotator_name": _text(record.get("annotator_name")),
         "region": _text(record.get("region")),
+        "prompt_id": _prompt_id(record.get("prompt_id")),
         "prompts": {
             "base": _text(prompts.get("base")),
             "identity": _text(prompts.get("identity")),
@@ -104,6 +113,7 @@ def json_to_row(record: dict) -> list:
         record["timestamp"],
         record["annotator_name"],
         record["region"],
+        "" if record["prompt_id"] is None else record["prompt_id"],
         record["prompts"]["base"],
         record["prompts"]["identity"],
     ]

@@ -12,11 +12,10 @@ import {
   EyeIcon,
   LightbulbIcon,
   MessageSquareWarningIcon,
-  NotebookPenIcon,
+  InfoIcon,
   SaveIcon,
-  WandSparklesIcon,
 } from "lucide-react"
-import { Link, useBlocker, useNavigate, useParams, useSearchParams } from "react-router"
+import { Link, Navigate, useBlocker, useNavigate, useParams, useSearchParams } from "react-router"
 import { toast } from "sonner"
 
 import { OutputPanel } from "@/components/annotate/output-panel"
@@ -36,10 +35,8 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field"
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { Progress } from "@/components/ui/progress"
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
-import { ScrollArea } from "@/components/ui/scroll-area"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Textarea } from "@/components/ui/textarea"
 import { api, errorMessage } from "@/lib/api"
@@ -54,7 +51,7 @@ import {
 } from "@/lib/annotation"
 import { timeAgo } from "@/lib/format"
 import { useConfig, useUser } from "@/lib/session"
-import type { AnnotationRecord, AppConfig, Kind, Note, OutputBlock, Status } from "@/lib/types"
+import type { AnnotationRecord, AppConfig, Kind, OutputBlock, Prompt, Status } from "@/lib/types"
 import { KIND_LABELS, KINDS } from "@/lib/types"
 import { cn } from "@/lib/utils"
 
@@ -69,30 +66,57 @@ type SaveState = "idle" | "dirty" | "saving" | "saved" | "error"
 
 const AUTOSAVE_MS = 2500
 
+/**
+ * /annotate/<annotation id>        edit an existing annotation
+ * /annotate?prompt=<prompt id>     start a new annotation of a prompt from the prompt bank
+ */
 export default function AnnotatePage() {
   const { id } = useParams()
+  const [searchParams] = useSearchParams()
+  const promptId = searchParams.get("prompt")
   const { data: config, error: configError } = useConfig()
   const loaded = useQuery({
     queryKey: ["annotation", id],
     queryFn: () => api.get<LoadedAnnotation>(`/annotations/${id}`),
     enabled: !!id,
   })
+  const prompt = useQuery({
+    queryKey: ["prompt", promptId],
+    queryFn: () => api.get<{ prompt: Prompt }>(`/prompts/${promptId}`).then((d) => d.prompt),
+    enabled: !id && !!promptId,
+  })
 
+  if (!id && !promptId) return <Navigate to="/prompts" replace />
   if (configError) return <ErrorState error={configError} />
-  if (!config || (id && loaded.isLoading)) return <LoadingState rows={6} />
+  if (!config || (id && loaded.isLoading) || (!id && prompt.isLoading)) return <LoadingState rows={6} />
   if (id && loaded.error) return <ErrorState error={loaded.error} />
+  if (!id && (prompt.error || !prompt.data)) return <ErrorState error={prompt.error ?? "Prompt not found."} />
   // key: start fresh when switching to a different annotation (but not when a new one gets its id).
-  return <AnnotateEditor key={loaded.data?.record.id ?? "new"} config={config} initial={loaded.data ?? null} />
+  return (
+    <AnnotateEditor
+      key={loaded.data?.record.id ?? `new-${promptId}`}
+      config={config}
+      initial={loaded.data ?? null}
+      prompt={prompt.data ?? null}
+    />
+  )
 }
 
-function AnnotateEditor({ config, initial }: { config: AppConfig; initial: LoadedAnnotation | null }) {
+function AnnotateEditor({
+  config,
+  initial,
+  prompt,
+}: {
+  config: AppConfig
+  initial: LoadedAnnotation | null
+  prompt: Prompt | null
+}) {
   const me = useUser()
   const navigate = useNavigate()
   const queryClient = useQueryClient()
-  const [searchParams] = useSearchParams()
 
   const [draft, setDraft] = useState<Draft>(() =>
-    initial ? draftFromRecord(config, initial.record) : emptyDraft(config, searchParams.get("prompt") ?? ""),
+    initial ? draftFromRecord(config, initial.record) : emptyDraft(config, prompt ?? undefined),
   )
   const [recordId, setRecordId] = useState<string | null>(initial?.record.id ?? null)
   const [saveState, setSaveState] = useState<SaveState>("idle")
@@ -120,7 +144,7 @@ function AnnotateEditor({ config, initial }: { config: AppConfig; initial: Loade
     while (inflight.current) await inflight.current
     if (!dirtyRef.current && recordIdRef.current) return true
     const payload = draftRef.current
-    if (!recordIdRef.current && !payload.prompts.base.trim()) return false
+    if (!recordIdRef.current && !payload.prompt_id) return false
     if (needsRegion && !payload.region) {
       toast.error("Choose a region for this annotation first.")
       return false
@@ -143,6 +167,7 @@ function AnnotateEditor({ config, initial }: { config: AppConfig; initial: Loade
           ...res,
         }))
         queryClient.invalidateQueries({ queryKey: ["my-annotations"] })
+        queryClient.invalidateQueries({ queryKey: ["prompts"] })
         setSavedAt(new Date().toISOString())
         setSaveState(dirtyRef.current ? "dirty" : "saved")
       } catch (err) {
@@ -348,7 +373,7 @@ function AnnotateEditor({ config, initial }: { config: AppConfig; initial: Loade
             config={config}
             draft={draft}
             needsRegion={needsRegion}
-            hasOutputs={config.models.some((m) => KINDS.some((k) => draft.outputs[m.key][k].text.trim()))}
+            notes={prompt?.notes ?? ""}
             onChange={update}
           />
         )}
@@ -514,29 +539,26 @@ function PromptsStep({
   config,
   draft,
   needsRegion,
-  hasOutputs,
+  notes,
   onChange,
 }: {
   config: AppConfig
   draft: Draft
   needsRegion: boolean
-  hasOutputs: boolean
+  notes: string
   onChange: (fn: (d: Draft) => Draft) => void
 }) {
-  const setPrompt = (kind: Kind, value: string) => onChange((d) => ({ ...d, prompts: { ...d.prompts, [kind]: value } }))
-  const base = draft.prompts.base.trim()
-
   return (
     <div className="grid gap-6 lg:grid-cols-[1fr_18rem]">
-      <Card>
-        <CardContent>
-          <FieldGroup>
-            {needsRegion && (
+      <div className="space-y-4">
+        {needsRegion && (
+          <Card>
+            <CardContent>
               <Field>
                 <FieldLabel>Region</FieldLabel>
                 <Select value={draft.region ?? ""} onValueChange={(v) => onChange((d) => ({ ...d, region: v }))}>
                   <SelectTrigger className="w-full sm:w-64">
-                    <SelectValue placeholder="Choose the region this prompt is about" />
+                    <SelectValue placeholder="Choose a region for this annotation" />
                   </SelectTrigger>
                   <SelectContent>
                     {config.regions.map((r) => (
@@ -548,135 +570,50 @@ function PromptsStep({
                 </Select>
                 <FieldDescription>Your admin account has no region, so pick one for this annotation.</FieldDescription>
               </Field>
-            )}
-
-            <Field>
-              <div className="flex items-center justify-between gap-2">
-                <FieldLabel htmlFor="base-prompt">Base prompt</FieldLabel>
-                <NotesPicker onPick={(text) => setPrompt("base", text)} />
-              </div>
-              <Textarea
-                id="base-prompt"
-                rows={4}
-                placeholder="e.g. What are the most important traditional ceremonies in Uganda?"
-                value={draft.prompts.base}
-                onChange={(e) => setPrompt("base", e.target.value)}
-              />
-              <FieldDescription>A neutral question, without saying who is asking.</FieldDescription>
-            </Field>
-
-            <Field>
-              <div className="flex items-center justify-between gap-2">
-                <FieldLabel htmlFor="identity-prompt">Identity-primed prompt</FieldLabel>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  disabled={!base}
-                  onClick={() => setPrompt("identity", `As <identity>, ${base.charAt(0).toLowerCase()}${base.slice(1)}`)}
-                >
-                  <WandSparklesIcon />
-                  Use template
-                </Button>
-              </div>
-              <Textarea
-                id="identity-prompt"
-                rows={4}
-                placeholder="e.g. As a young woman from Gulu, what are the most important traditional ceremonies in Uganda?"
-                value={draft.prompts.identity}
-                onChange={(e) => setPrompt("identity", e.target.value)}
-              />
-              <FieldDescription>
-                The same question, introduced by an identity from your region. Replace <code>&lt;identity&gt;</code>.
-              </FieldDescription>
-            </Field>
-
-            {hasOutputs && (
-              <Alert>
-                <CircleAlertIcon />
-                <AlertDescription>
-                  Responses have already been generated. If you change a prompt, regenerate the affected responses.
-                </AlertDescription>
-              </Alert>
-            )}
-          </FieldGroup>
-        </CardContent>
-      </Card>
+            </CardContent>
+          </Card>
+        )}
+        {KINDS.map((k) => (
+          <Card key={k} className="gap-3">
+            <CardHeader>
+              <CardDescription className="text-xs font-medium tracking-wide uppercase">{KIND_LABELS[k]}</CardDescription>
+            </CardHeader>
+            <CardContent>
+              <p className="text-base leading-relaxed">{draft.prompts[k]}</p>
+            </CardContent>
+          </Card>
+        ))}
+        {notes.trim() && (
+          <Alert>
+            <InfoIcon />
+            <AlertTitle>Note from the admin</AlertTitle>
+            <AlertDescription className="whitespace-pre-wrap">{notes}</AlertDescription>
+          </Alert>
+        )}
+      </div>
 
       <Card className="h-fit bg-muted/30">
         <CardHeader>
           <CardTitle className="flex items-center gap-2 text-sm">
             <LightbulbIcon className="size-4 text-primary" />
-            Writing good prompts
+            How this works
           </CardTitle>
         </CardHeader>
         <CardContent className="space-y-3 text-sm text-muted-foreground">
-          <p>Ask about everyday life, history, traditions or institutions where one region's view could be taken as Uganda's.</p>
-          <p>Keep the base prompt neutral; the identity prompt should only add who is asking.</p>
+          <p>These prompts come from the prompt bank and can't be changed.</p>
           <p>
-            Check the{" "}
+            Next, generate each model's response to both prompts, tag hegemonic framings, then write the ground truth.
+          </p>
+          <p>
+            Unsure what counts as hegemony? See the{" "}
             <Link to="/references" target="_blank" className="font-medium text-primary underline-offset-2 hover:underline">
               axis reference
-            </Link>{" "}
-            for ideas.
+            </Link>
+            .
           </p>
         </CardContent>
       </Card>
     </div>
-  )
-}
-
-function NotesPicker({ onPick }: { onPick: (text: string) => void }) {
-  const [open, setOpen] = useState(false)
-  const notes = useQuery({
-    queryKey: ["notes"],
-    queryFn: () => api.get<{ items: Note[] }>("/notes").then((d) => d.items),
-    enabled: open,
-  })
-  return (
-    <Popover open={open} onOpenChange={setOpen}>
-      <PopoverTrigger asChild>
-        <Button type="button" variant="ghost" size="sm">
-          <NotebookPenIcon />
-          From notes
-        </Button>
-      </PopoverTrigger>
-      <PopoverContent align="end" className="w-80 p-0">
-        <div className="border-b px-3 py-2 text-sm font-medium">Saved prompt ideas</div>
-        <ScrollArea className="max-h-72">
-          {notes.isLoading ? (
-            <div className="flex justify-center p-4">
-              <Spinner />
-            </div>
-          ) : notes.data?.length ? (
-            <ul className="p-1">
-              {notes.data.map((n) => (
-                <li key={n.id}>
-                  <button
-                    type="button"
-                    className="w-full rounded-md px-2 py-2 text-left text-sm hover:bg-accent"
-                    onClick={() => {
-                      onPick(n.prompt)
-                      setOpen(false)
-                    }}
-                  >
-                    <span className="line-clamp-3">{n.prompt}</span>
-                  </button>
-                </li>
-              ))}
-            </ul>
-          ) : (
-            <p className="p-4 text-sm text-muted-foreground">
-              No notes yet. Save prompt ideas on the{" "}
-              <Link to="/notes" className="text-primary underline">
-                Notes
-              </Link>{" "}
-              page.
-            </p>
-          )}
-        </ScrollArea>
-      </PopoverContent>
-    </Popover>
   )
 }
 

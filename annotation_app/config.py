@@ -48,10 +48,6 @@ MODEL_REVIEW_PREFIXES = {
 	"gptoss": "model3",
 }
 
-# Prompt-similarity check ("Check similarity" button + embeddings on save). Needs an
-# OpenRouter key (Groq has no embeddings API). Set to True to turn it back on.
-PROMPT_SIMILARITY_ENABLED = False
-
 # Demographic questions annotators answer on first login: field -> (label, options).
 # An empty options list means free text.
 PROFILE_FIELDS = {
@@ -109,13 +105,11 @@ ANNOTATIONS_DB_PATH = os.environ.get("ANNOTATIONS_DB_PATH", str(DATA_DIR / "anno
 def _local_dev_keys():
 	"""Keys used when accounts/apikeys.json is absent, for local testing only."""
 	groq_key = os.environ.get("GROQ_API_KEY", "")
-	openrouter_key = os.environ.get("OPENROUTER_API_KEY", "")
 	keys = {
 		"FLASK_SECRET_KEY": os.environ.get("FLASK_SECRET_KEY", "local-dev-secret-key"),
 		"ADMIN_USERNAME": os.environ.get("ADMIN_USERNAME", "admin"),
 		"ADMIN_PASSWORD_HASH": generate_password_hash(os.environ.get("ADMIN_PASSWORD", "admin")),
 		"GROQ_API_KEY": groq_key,
-		"OPENAI_API_KEY": openrouter_key,  # OpenRouter key; used only for prompt-similarity embeddings
 	}
 	print(
 		f"⚠️  {API_KEYS_PATH} not found — using local dev keys "
@@ -123,8 +117,6 @@ def _local_dev_keys():
 	)
 	if not groq_key:
 		print("⚠️  GROQ_API_KEY not set — model generation will fail.")
-	if PROMPT_SIMILARITY_ENABLED and not openrouter_key:
-		print("⚠️  OPENROUTER_API_KEY not set — the prompt-similarity check will fail.")
 	return keys
 
 
@@ -142,7 +134,8 @@ def _build_headers():
 		"timestamp",
 		"annotator_name",
 		"region",
-		# --- prompts ---
+		# --- prompts (copied from the prompt bank) ---
+		"prompt_id",
 		"base_prompt",
 		"identity_prompt",
 	]

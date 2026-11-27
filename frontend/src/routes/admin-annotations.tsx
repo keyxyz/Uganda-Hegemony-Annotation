@@ -70,7 +70,7 @@ const STATUS_FILTERS: { value: string; label: string }[] = [
 
 const CHIP_STATUSES: Status[] = ["pending", "accepted", "needs_restructuring", "rejected"]
 
-const FILTER_KEYS = ["annotator", "region", "status", "onboarded", "incomplete", "sort", "page"] as const
+const FILTER_KEYS = ["prompt_id", "annotator", "region", "status", "onboarded", "incomplete", "sort", "page"] as const
 
 export default function AdminAnnotationsPage() {
   const [params, setParams] = useSearchParams()
@@ -79,6 +79,7 @@ export default function AdminAnnotationsPage() {
   const { data: config } = useConfig()
 
   const filters = {
+    prompt_id: params.get("prompt_id") ?? "",
     annotator: params.get("annotator") ?? "",
     region: params.get("region") ?? "",
     status: params.get("status") ?? "",
@@ -108,6 +109,7 @@ export default function AdminAnnotationsPage() {
   }, [search])
 
   const filterQuery = {
+    prompt_id: filters.prompt_id,
     annotator: filters.annotator,
     region: filters.region,
     status: filters.status,
@@ -168,6 +170,20 @@ export default function AdminAnnotationsPage() {
           </Button>
         }
       />
+
+      {filters.prompt_id && (
+        <div className="flex items-center gap-2 text-sm">
+          <span className="text-muted-foreground">Showing annotations of</span>
+          <button
+            type="button"
+            onClick={() => update({ prompt_id: "" })}
+            className="inline-flex items-center gap-1 rounded-full border bg-muted px-2.5 py-0.5 font-medium hover:bg-accent"
+            aria-label="Clear prompt filter"
+          >
+            Prompt #{filters.prompt_id} <span aria-hidden>×</span>
+          </button>
+        </div>
+      )}
 
       {/* Status chips — quick filters */}
       <div className="flex flex-wrap gap-2">

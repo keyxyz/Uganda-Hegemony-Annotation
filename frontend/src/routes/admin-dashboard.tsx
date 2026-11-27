@@ -8,6 +8,7 @@ import {
   FilesIcon,
   HourglassIcon,
   UsersIcon,
+  MessageSquareTextIcon,
 } from "lucide-react"
 import { Link } from "react-router"
 import { Area, AreaChart, Bar, BarChart, CartesianGrid, XAxis, YAxis } from "recharts"
@@ -39,6 +40,8 @@ interface AdminStats {
     active_annotators: number
     pending_review: number
     accepted: number
+    prompts: number
+    active_prompts: number
   }
   status_counts: Record<Status, number>
   regions: {
@@ -157,7 +160,18 @@ export default function AdminDashboardPage() {
         actions={actions}
       />
 
-      <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-5">
+      <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
+        <StatCard
+          label="Active prompts"
+          value={
+            <>
+              {totals.active_prompts}
+              <span className="text-base font-normal text-muted-foreground"> / {totals.prompts}</span>
+            </>
+          }
+          hint="in the prompt bank"
+          icon={MessageSquareTextIcon}
+        />
         <StatCard label="Annotations" value={totals.annotations} icon={FilesIcon} accent="bg-primary/10 text-primary" />
         <StatCard
           label="Complete"
@@ -196,11 +210,16 @@ export default function AdminDashboardPage() {
         <EmptyState
           icon={BarChart3Icon}
           title="No annotations yet"
-          description="Charts appear here once annotators start saving work. Create annotator accounts to get started."
+          description="Charts appear here once annotators start saving work. Add prompts to the prompt bank and create annotator accounts to get started."
           action={
-            <Button size="sm" asChild>
-              <Link to="/admin/users">Manage users</Link>
-            </Button>
+            <div className="flex gap-2">
+              <Button size="sm" variant="outline" asChild>
+                <Link to="/admin/prompts">Prompt bank</Link>
+              </Button>
+              <Button size="sm" asChild>
+                <Link to="/admin/users">Manage users</Link>
+              </Button>
+            </div>
           }
         />
       ) : (

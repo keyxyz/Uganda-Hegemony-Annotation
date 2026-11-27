@@ -14,15 +14,16 @@ import AccountPage from "@/routes/account"
 const AdminAnnotationsPage = lazy(() => import("@/routes/admin-annotations"))
 const AdminDashboardPage = lazy(() => import("@/routes/admin-dashboard"))
 const AdminUsersPage = lazy(() => import("@/routes/admin-users"))
+const AdminPromptsPage = lazy(() => import("@/routes/admin-prompts"))
 import AnnotatePage from "@/routes/annotate"
 import AnnotationViewPage from "@/routes/annotation-view"
 import ExamplesPage from "@/routes/examples"
 import LoginPage from "@/routes/login"
 import MyAnnotationsPage from "@/routes/my-annotations"
 import NotFoundPage from "@/routes/not-found"
-import NotesPage from "@/routes/notes"
 const PeerReviewFormPage = lazy(() => import("@/routes/peer-review-form"))
 const PeerReviewQueuePage = lazy(() => import("@/routes/peer-review-queue"))
+import PromptsPage from "@/routes/prompts"
 import ReferencesPage from "@/routes/references"
 import WelcomePage from "@/routes/welcome"
 
@@ -37,7 +38,7 @@ const queryClient = new QueryClient({
 
 function Home() {
   const { data: me } = useMe()
-  return <Navigate to={me?.role === "admin" ? "/admin" : "/annotations"} replace />
+  return <Navigate to={me?.role === "admin" ? "/admin" : "/prompts"} replace />
 }
 
 const h = (handle: RouteHandle) => handle
@@ -68,7 +69,7 @@ const router = createBrowserRouter([
             element: <AnnotationViewPage />,
             handle: h({ crumb: "Annotation", parent: { label: "My annotations", to: "/annotations" } }),
           },
-          { path: "/notes", element: <NotesPage />, handle: h({ crumb: "Notes" }) },
+          { path: "/prompts", element: <PromptsPage />, handle: h({ crumb: "Prompts" }) },
           { path: "/peer-review", element: <PeerReviewQueuePage />, handle: h({ crumb: "Peer review" }) },
           {
             path: "/peer-review/:id",
@@ -87,6 +88,7 @@ const router = createBrowserRouter([
                 handle: h({ crumb: "Annotation", parent: { label: "All annotations", to: "/admin/annotations" } }),
               },
               { path: "/admin/users", element: <AdminUsersPage />, handle: h({ crumb: "Users" }) },
+              { path: "/admin/prompts", element: <AdminPromptsPage />, handle: h({ crumb: "Prompt bank" }) },
             ],
           },
           { path: "*", element: <NotFoundPage />, handle: h({ crumb: "Not found" }) },
