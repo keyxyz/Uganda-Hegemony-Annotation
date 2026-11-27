@@ -1,10 +1,10 @@
 # app.py
 from flask import Flask, render_template, request, redirect, jsonify, url_for, abort, Response, send_from_directory
 from storage import *
-from sheets import *
 from flask import session
 import json
 from config import *
+from annotation_db import *
 from llm import *
 import secrets
 from werkzeug.security import check_password_hash, generate_password_hash
@@ -484,13 +484,13 @@ def _reviewable_records_for_user(records, user):
 
 def _load_annotation_record(annotation_id):
     try:
-        records = load_records_from_sheet()
-        data_source = "Google Sheets"
+        records = load_annotation_records()
+        data_source = BACKEND_LABEL
         load_error = None
     except Exception as e:
         records = load_records()
         data_source = "Local JSONL (fallback)"
-        load_error = f"Could not load records from Google Sheets: {e}. Showing local data."
+        load_error = f"Could not load records from {BACKEND_LABEL}: {e}. Showing local data."
 
     record = next((r for r in records if r.get("id") == annotation_id), None)
     return record, data_source, load_error
@@ -695,7 +695,7 @@ def _persist_annotation_record(record, editing_id=None):
         # If stale editing_id leaked in session, fall back to creating a new row.
         if not record_exists:
             write_jsonl(record)
-            append_row(json_to_row(record))
+            insert_record(record)
             _safe_upsert_prompt_embedding(record)
             return record["id"], "created"
 
@@ -714,12 +714,12 @@ def _persist_annotation_record(record, editing_id=None):
                 updated_records.append(r)
 
         rewrite_jsonl(updated_records)
-        update_row_by_id(editing_id, json_to_row(record))
+        update_record(editing_id, record)
         _safe_upsert_prompt_embedding(record)
         return editing_id, "updated"
 
     write_jsonl(record)
-    append_row(json_to_row(record))
+    insert_record(record)
     _safe_upsert_prompt_embedding(record)
     return record["id"], "created"
 
@@ -1030,7 +1030,7 @@ def prompt_review():
         )
 
     try:
-        records = load_records_from_sheet()
+        records = load_annotation_records()
         reviewed_ids = list_completed_iaa_annotation_ids_for_reviewer(user["username"])
     except Exception as e:
         return render_template(
@@ -1074,7 +1074,7 @@ def review_annotation(annotation_id):
     if not _can_access_inter_annotator_review(user):
         abort(403)
 
-    records = load_records_from_sheet()
+    records = load_annotation_records()
     record = next((r for r in records if r.get("id") == annotation_id), None)
 
     if not record:
@@ -1117,7 +1117,7 @@ def submit_review():
     if not annotation_id:
         abort(400)
 
-    records = load_records_from_sheet()
+    records = load_annotation_records()
     record = next((r for r in records if r.get("id") == annotation_id), None)
 
     if not record:
@@ -1174,12 +1174,12 @@ def examples():
         return _has_text(record.get("ground_truth"))
 
     try:
-        records = load_records_from_sheet()
+        records = load_annotation_records()
     except Exception as e:
         return render_template(
             "examples.html",
             samples=[],
-            error=f"Could not load examples from Google Sheets: {e}"
+            error=f"Could not load examples from {BACKEND_LABEL}: {e}"
         )
 
     if EXAMPLE_ANNOTATION_IDS:
@@ -1244,15 +1244,15 @@ def records():
 @admin_required
 def admin():
     user = session.get("user")
-    data_source = "Google Sheets"
+    data_source = BACKEND_LABEL
     error = None
 
     try:
-        records = load_records_from_sheet()
+        records = load_annotation_records()
     except Exception as e:
         records = load_records()
         data_source = "Local JSONL (fallback)"
-        error = f"Could not load records from Google Sheets: {e}. Showing local data."
+        error = f"Could not load records from {BACKEND_LABEL}: {e}. Showing local data."
 
     query_state = (request.args.get("state") or "").strip()
     query_annotator = (request.args.get("annotator") or "").strip()
@@ -1444,9 +1444,9 @@ def admin():
 @app.route("/admin/dashboard-stats")
 @admin_required
 def admin_dashboard_stats():
-    data_source = "Google Sheets"
+    data_source = BACKEND_LABEL
     try:
-        records = load_records_from_sheet()
+        records = load_annotation_records()
     except Exception as e:
         records = load_records()
         data_source = f"Local JSONL (fallback): {e}"
@@ -1514,7 +1514,7 @@ def export_iaa_reviews_csv():
 @admin_required
 def export_annotations_csv():
     try:
-        records = load_records_from_sheet()
+        records = load_annotation_records()
     except Exception as e:
         abort(500, description=f"Could not export annotations: {e}")
 
@@ -1529,7 +1529,7 @@ def export_annotations_csv():
     return Response(
         csv_data,
         mimetype="text/csv",
-        headers={"Content-Disposition": "attachment; filename=annotations_sheet1.csv"},
+        headers={"Content-Disposition": "attachment; filename=annotations.csv"},
     )
 
 
@@ -1554,7 +1554,7 @@ def admin_load_annotation(annotation_id):
         }
 
         try:
-            update_row_by_id(annotation_id, json_to_row(updated_record))
+            update_record(annotation_id, updated_record)
             _sync_local_record_fields(
                 annotation_id,
                 {
@@ -1601,13 +1601,7 @@ def admin_delete():
     # Rewrite JSONL
     rewrite_jsonl(remaining)
 
-    clear_sheet_data()
-
-    # Rebuild Google Sheet
-    try:
-        rebuild_sheet_from_records(remaining)
-    except Exception as e:
-        print("Sheet rebuild failed:", e)
+    replace_all_records(remaining)
 
     return redirect(url_for("admin"))
 
@@ -1636,13 +1630,13 @@ def load_annotation():
 
     user = session["user"]["username"]
     try:
-        records = load_records_from_sheet()
+        records = load_annotation_records()
         review_counts = count_completed_iaa_reviews_by_annotation()
         print("REVIEW COUNTS" , review_counts)
     except Exception as e:
         return render_template(
             "load_annotation.html",
-            error=f"Could not load annotations from Google Sheets: {e}",
+            error=f"Could not load annotations from {BACKEND_LABEL}: {e}",
             user_records=[],
             review_counts={}
         )

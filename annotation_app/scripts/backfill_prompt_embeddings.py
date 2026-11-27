@@ -7,12 +7,12 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 APP_DIR = os.path.dirname(SCRIPT_DIR)
 sys.path.insert(0, APP_DIR)
 
-from sheets import load_records_from_sheet
+from annotation_db import load_annotation_records
 from prompt_similarity import load_prompt_index, upsert_prompt_embedding_for_record
 
 
 def main():
-    records = load_records_from_sheet()
+    records = load_annotation_records()
     index_data = load_prompt_index()
     existing_ids = set(index_data.get("items", {}).keys())
 

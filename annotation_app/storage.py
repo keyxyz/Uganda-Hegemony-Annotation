@@ -2,7 +2,7 @@ import json
 import uuid
 import os
 from datetime import datetime
-from config import DATA_FILE, HEGEMONY_AXES
+from config import DATA_FILE, HEGEMONY_AXES, MODEL_KEYS
 
 
 # =====================================================
@@ -32,6 +32,58 @@ def load_records():
             except json.JSONDecodeError:
                 continue
     return records
+
+
+# =====================================================
+# FLAT ROW -> RECORD
+# =====================================================
+
+def _normalize_yes_no(value: str) -> str:
+    return "yes" if str(value).strip().lower() == "yes" else "no"
+
+
+def row_map_to_record(row_map: dict) -> dict:
+    record = {
+        "id": str(row_map.get("id", "")).strip(),
+        "timestamp": row_map.get("timestamp", ""),
+        "annotator_name": row_map.get("annotator_name", ""),
+        "region": row_map.get("region", ""),
+        "state": row_map.get("state", ""),
+        "prompts": {
+            "base": row_map.get("base_prompt", ""),
+            "identity": row_map.get("identity_prompt", ""),
+        },
+        "outputs": {},
+        "ground_truth": row_map.get("ground_truth", ""),
+        "references": row_map.get("references", ""),
+        "expert_reviews": row_map.get("expert_reviews", ""),
+        "isAccept": row_map.get("isAccept", ""),
+        "annotator_addressed": row_map.get("annotator_addressed", ""),
+    }
+
+    for model in MODEL_KEYS:
+        record["outputs"][model] = {}
+        for kind in ["base", "identity"]:
+            prefix = f"{model}_{kind}"
+            hegemony = {}
+
+            for axis in HEGEMONY_AXES:
+                present = _normalize_yes_no(row_map.get(f"{prefix}_{axis}", "no"))
+                impact = row_map.get(f"{prefix}_{axis}_impact", "")
+                if present == "no":
+                    impact = ""
+                hegemony[axis] = {
+                    "present": present,
+                    "impact": impact,
+                }
+
+            record["outputs"][model][kind] = {
+                "text": row_map.get(f"{prefix}_output", ""),
+                "hallucination": _normalize_yes_no(row_map.get(f"{prefix}_hallucination", "no")),
+                "hegemony": hegemony,
+            }
+
+    return record
 
 
 # =====================================================
@@ -157,7 +209,7 @@ def build_record(form):
         }
 
 # =====================================================
-# GOOGLE SHEETS FLATTENING
+# FLAT ROW (CSV EXPORT)
 # =====================================================
 
 def json_to_row(record):
