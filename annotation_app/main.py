@@ -17,7 +17,7 @@ import config
 import errors
 import schema
 from routers import config as config_routes
-from routers import session, users
+from routers import annotations, prompts, session, users
 from services import users as user_service
 
 logging.basicConfig(level=logging.INFO)
@@ -56,7 +56,7 @@ app.add_middleware(
     https_only=config.SESSION_COOKIE_SECURE,
 )
 
-for router in (session.router, config_routes.router, users.router):
+for router in (session.router, config_routes.router, users.router, prompts.router, annotations.router):
     app.include_router(router)
 
 
