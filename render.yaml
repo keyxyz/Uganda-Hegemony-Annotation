@@ -9,7 +9,7 @@ services:
     branch: uganda-adaptation
     healthCheckPath: /api/health
     envVars:
-      - key: FLASK_SECRET_KEY
+      - key: SECRET_KEY
         generateValue: true
       - key: ADMIN_USERNAME
         value: admin
