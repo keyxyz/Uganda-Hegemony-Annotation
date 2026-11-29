@@ -1,5 +1,10 @@
 import {
   BookOpenTextIcon,
+  BotIcon,
+  MapPinIcon,
+  SettingsIcon,
+  ShapesIcon,
+  UsersRoundIcon,
   ChevronsUpDownIcon,
   ClipboardCheckIcon,
   ExternalLinkIcon,
@@ -49,7 +54,8 @@ import {
   useSidebar,
 } from "@/components/ui/sidebar"
 import { initials } from "@/lib/format"
-import { useConfig, useLogout, useMe } from "@/lib/session"
+import { RESOURCE_LINKS } from "@/content/links"
+import { useLogout, useMe } from "@/lib/session"
 
 interface NavItem {
   title: string
@@ -91,7 +97,7 @@ function NavGroup({ label, items }: { label: string; items: NavItem[] }) {
 
 export function AppSidebar() {
   const { data: me } = useMe()
-  const { data: config } = useConfig()
+  const links = RESOURCE_LINKS.filter((l) => !l.onboardedOnly || me?.role === "admin" || me?.onboarded)
 
   const workspace: NavItem[] = [
     { title: "Prompts", to: "/prompts", icon: ListTodoIcon },
@@ -105,6 +111,13 @@ export function AppSidebar() {
     { title: "Prompt bank", to: "/admin/prompts", icon: MessageSquareTextIcon },
     { title: "All annotations", to: "/admin/annotations", icon: LibraryIcon },
     { title: "Users", to: "/admin/users", icon: UsersIcon },
+  ]
+  const configuration: NavItem[] = [
+    { title: "Regions", to: "/admin/regions", icon: MapPinIcon },
+    { title: "Models", to: "/admin/models", icon: BotIcon },
+    { title: "Axes", to: "/admin/axes", icon: ShapesIcon },
+    { title: "Peer-review groups", to: "/admin/peer-review-groups", icon: UsersRoundIcon },
+    { title: "Settings", to: "/admin/settings", icon: SettingsIcon },
   ]
   const learn: NavItem[] = [
     { title: "Axis reference", to: "/references", icon: BookOpenTextIcon },
@@ -134,12 +147,13 @@ export function AppSidebar() {
       <SidebarContent>
         <NavGroup label="Workspace" items={workspace} />
         {me?.role === "admin" && <NavGroup label="Admin" items={admin} />}
+        {me?.role === "admin" && <NavGroup label="Configuration" items={configuration} />}
         <NavGroup label="Learn" items={learn} />
-        {config && config.resource_links.length > 0 && (
+        {links.length > 0 && (
           <SidebarGroup>
             <SidebarGroupLabel>Resources</SidebarGroupLabel>
             <SidebarMenu>
-              {config.resource_links.map((link) => (
+              {links.map((link) => (
                 <SidebarMenuItem key={link.url}>
                   <SidebarMenuButton asChild tooltip={link.label} size="sm">
                     <a href={link.url} target="_blank" rel="noreferrer">

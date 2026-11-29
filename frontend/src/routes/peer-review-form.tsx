@@ -20,6 +20,7 @@ import { Button } from "@/components/ui/button"
 import { Progress } from "@/components/ui/progress"
 import { Textarea } from "@/components/ui/textarea"
 import { api, errorMessage } from "@/lib/api"
+import { modelLabel, recordModelKeys, taggedAxes } from "@/lib/annotation"
 import { useConfig } from "@/lib/session"
 import { KIND_LABELS, KINDS, type AnnotationRecord, type AppConfig, type Kind, type OutputBlock } from "@/lib/types"
 import { cn } from "@/lib/utils"
@@ -117,11 +118,12 @@ function ReviewForm({ id, data, config }: { id: string; data: ReviewResponse; co
 
   const outputSections = useMemo(
     () =>
-      config.models.map((model) => ({
-        model,
-        kinds: KINDS.map((kind) => ({ kind, questions: outputQuestions(`${model.review_prefix}_${kind}`) })),
+      // Questions per model output in this annotation (answer keys: `${modelKey}_${kind}_q1` …).
+      recordModelKeys(config, record.outputs).map((key) => ({
+        model: { key, label: modelLabel(config, key) },
+        kinds: KINDS.map((kind) => ({ kind, questions: outputQuestions(`${key}_${kind}`) })),
       })),
-    [config.models],
+    [config, record.outputs],
   )
 
   // Questions in page order, so "first missing" scrolls to the topmost one.
@@ -336,7 +338,7 @@ function OutputColumn({
   readOnly?: boolean
   highlightMissing?: boolean
 }) {
-  const tagged = config.axes.filter((axis) => block?.hegemony?.[axis.key]?.present === "yes")
+  const tagged = block ? taggedAxes(config, block) : []
   return (
     <div className="flex min-w-0 flex-col gap-4">
       <div className="overflow-hidden rounded-xl border">

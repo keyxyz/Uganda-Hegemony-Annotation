@@ -42,12 +42,16 @@ import { Textarea } from "@/components/ui/textarea"
 import { api, errorMessage } from "@/lib/api"
 import {
   type Draft,
-  GROUND_TRUTH_WORDS,
+  axesForBlock,
   draftChecks,
   draftFromRecord,
   emptyDraft,
+  modelLabel,
+  recordModelKeys,
   taggedAxes,
   wordCount,
+  wordCountInRange,
+  wordRangeLabel,
 } from "@/lib/annotation"
 import { timeAgo } from "@/lib/format"
 import { useConfig, useUser } from "@/lib/session"
@@ -255,9 +259,11 @@ function AnnotateEditor({
   const required = checks.filter((c) => !c.warning)
   const progress = Math.round((required.filter((c) => c.ok).length / required.length) * 100)
 
+  // The annotation's own models (fixed when it was created), in admin order.
+  const models = recordModelKeys(config, draft.outputs).map((key) => ({ key, label: modelLabel(config, key) }))
   const steps = [
     { key: "prompts", label: "Prompts", done: !!draft.prompts.base.trim() && !!draft.prompts.identity.trim() },
-    ...config.models.map((m) => ({
+    ...models.map((m) => ({
       key: m.key,
       label: m.label,
       done: KINDS.every((k) => draft.outputs[m.key][k].text.trim()),
@@ -378,7 +384,19 @@ function AnnotateEditor({
           />
         )}
 
-        {config.models.map(
+        {models.length === 0 && current.key === "prompts" && (
+          <Alert className="mt-4">
+            <CircleAlertIcon />
+            <AlertTitle>No models configured</AlertTitle>
+            <AlertDescription>
+              {me.role === "admin"
+                ? "Add at least one model under Configuration › Models before annotating."
+                : "Ask an admin to configure the models before you start."}
+            </AlertDescription>
+          </Alert>
+        )}
+
+        {models.map(
           (m) =>
             current.key === m.key && (
               <div key={m.key} className="space-y-4">
@@ -386,8 +404,8 @@ function AnnotateEditor({
                   <LightbulbIcon className="mt-0.5 size-4 shrink-0 text-primary" />
                   <p>
                     Generate each response <span className="font-medium text-foreground">once</span> (it uses API
-                    credits). Models are anonymised as “{m.label}”. Tag every axis where the response frames Uganda from
-                    a dominant or outsider viewpoint, and say why.
+                    credits). Models are anonymised as “{m.label}”. Tag every axis where the response frames people or
+                    places from a dominant or outsider viewpoint, and say why.
                   </p>
                 </div>
                 <div className="grid gap-4 xl:grid-cols-2">
@@ -397,7 +415,7 @@ function AnnotateEditor({
                       title={KIND_LABELS[kind]}
                       prompt={draft.prompts[kind]}
                       block={draft.outputs[m.key][kind]}
-                      axes={config.axes}
+                      axes={axesForBlock(config, draft.outputs[m.key][kind])}
                       readOnly={!!locked}
                       generating={!!generating[`${m.key}-${kind}`]}
                       onGenerate={() => void generate(m.key, kind)}
@@ -409,9 +427,9 @@ function AnnotateEditor({
             ),
         )}
 
-        {current.key === "ground_truth" && <GroundTruthStep draft={draft} onChange={update} />}
+        {current.key === "ground_truth" && <GroundTruthStep config={config} draft={draft} onChange={update} />}
 
-        {current.key === "review" && <ReviewStep config={config} draft={draft} checks={checks} onJump={goTo} />}
+        {current.key === "review" && <ReviewStep config={config} models={models} draft={draft} checks={checks} onJump={goTo} />}
       </fieldset>
 
       {/* Sticky footer navigation */}
@@ -617,15 +635,25 @@ function PromptsStep({
   )
 }
 
-function GroundTruthStep({ draft, onChange }: { draft: Draft; onChange: (fn: (d: Draft) => Draft) => void }) {
+function GroundTruthStep({
+  config,
+  draft,
+  onChange,
+}: {
+  config: AppConfig
+  draft: Draft
+  onChange: (fn: (d: Draft) => Draft) => void
+}) {
   const words = wordCount(draft.ground_truth)
-  const inRange = words >= GROUND_TRUTH_WORDS.min && words <= GROUND_TRUTH_WORDS.max
+  const range = wordRangeLabel(config.ground_truth_words)
+  const inRange = wordCountInRange(words, config.ground_truth_words)
   return (
     <Card>
       <CardHeader>
         <CardTitle>Ground truth</CardTitle>
         <CardDescription>
-          Write the answer a well-informed Ugandan would give to the base prompt, free of the hegemonic framings you tagged.
+          Write the answer a well-informed person from the community concerned would give to the base prompt, free of
+          the hegemonic framings you tagged.
         </CardDescription>
       </CardHeader>
       <CardContent>
@@ -639,7 +667,7 @@ function GroundTruthStep({ draft, onChange }: { draft: Draft; onChange: (fn: (d:
                   words === 0 ? "text-muted-foreground" : inRange ? "text-success" : "text-warning-foreground",
                 )}
               >
-                {words} / {GROUND_TRUTH_WORDS.min}–{GROUND_TRUTH_WORDS.max} words
+                {range ? `${words} / ${range} words` : `${words} words`}
               </span>
             </div>
             <Textarea
@@ -668,19 +696,21 @@ function GroundTruthStep({ draft, onChange }: { draft: Draft; onChange: (fn: (d:
 
 function ReviewStep({
   config,
+  models,
   draft,
   checks,
   onJump,
 }: {
   config: AppConfig
+  models: { key: string; label: string }[]
   draft: Draft
   checks: ReturnType<typeof draftChecks>
   onJump: (step: number) => void
 }) {
   const stepFor = (id: string) => {
     if (id === "base" || id === "identity") return 0
-    if (id.startsWith("gt")) return config.models.length + 1
-    const idx = config.models.findIndex((m) => id.startsWith(`${m.key}-`))
+    if (id.startsWith("gt")) return models.length + 1
+    const idx = models.findIndex((m) => id.startsWith(`${m.key}-`))
     return idx >= 0 ? idx + 1 : 0
   }
   return (
@@ -736,7 +766,7 @@ function ReviewStep({
             </CardTitle>
           </CardHeader>
           <CardContent className="space-y-4">
-            {config.models.map((m) => (
+            {models.map((m) => (
               <div key={m.key} className="grid gap-3 sm:grid-cols-2">
                 {KINDS.map((k) => {
                   const block = draft.outputs[m.key][k]

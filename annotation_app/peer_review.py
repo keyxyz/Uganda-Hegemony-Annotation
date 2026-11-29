@@ -2,19 +2,19 @@
 Peer (inter-annotator) review: who may review, which annotations they're assigned,
 and validation of submitted reviews.
 
-Assignments are generated per region from PEER_REVIEW_ASSIGNMENT_CONFIGS (config.py)
-and stored in the peer_review_assignments table the first time they're needed, so they stay stable.
+Assignments are generated per region from the admin-configured peer-review groups
+(catalog.peer_review_groups) and stored in the peer_review_assignments table the first time they're needed, so they stay stable.
 """
 
 import json
 import random
 from collections import defaultdict
 
+import catalog
 import db
-from config import MODEL_KEYS, MODEL_REVIEW_PREFIXES, PEER_REVIEW_ASSIGNMENT_CONFIGS
 from storage import KINDS, now_iso
 
-# Review fields: (db column, required). Scores are 1–5; comment columns end in _comment.
+# Review questions: (answer key, required). Scores are 1–5; comment keys end in _comment.
 PROMPT_FIELDS = [
     ("prompt_q1", True), ("prompt_q1_comment", False),
     ("prompt_q2", True), ("prompt_q2_comment", False),
@@ -29,17 +29,14 @@ FINAL_FIELDS = [
 ]
 
 
-def _output_fields():
-    fields = []
-    for model in MODEL_KEYS:
+def review_fields(record) -> list:
+    """All questions for one annotation: prompts, 3 per model output in the record, then final ones."""
+    fields = list(PROMPT_FIELDS)
+    for model in (record.get("outputs") or {}):
         for kind in KINDS:
-            prefix = f"{MODEL_REVIEW_PREFIXES[model]}_{kind}"
             for q in ("q1", "q2", "q3"):
-                fields += [(f"{prefix}_{q}", True), (f"{prefix}_{q}_comment", True)]
-    return fields
-
-
-REVIEW_FIELDS = PROMPT_FIELDS + _output_fields() + FINAL_FIELDS
+                fields += [(f"{model}_{kind}_{q}", True), (f"{model}_{kind}_{q}_comment", True)]
+    return fields + FINAL_FIELDS
 
 
 def _norm(value) -> str:
@@ -109,13 +106,13 @@ def _dedupe(records):
 
 def _generate_region_assignment(records, region, onboarded_usernames):
     """Seeded sample of each listed annotator's accepted work, split among the other listed annotators."""
-    config = PEER_REVIEW_ASSIGNMENT_CONFIGS.get(_norm(region))
-    if not config:
+    group = catalog.get_peer_review_group(region)
+    if not group or len(group["quotas"]) < 2:
         return None
 
-    seed = str(config.get("seed") or region)
-    annotators = [_norm(u) for u in config.get("annotators", []) if _norm(u)]
-    quotas = {_norm(u): int(q) for u, q in (config.get("per_annotator_quota") or {}).items()}
+    seed = str(group["seed"] or region)
+    quotas = {_norm(u): int(q) for u, q in group["quotas"].items() if _norm(u)}
+    annotators = list(quotas)
 
     by_creator = defaultdict(list)
     for r in records:
@@ -166,7 +163,7 @@ def assigned_records(records, user, onboarded_usernames):
     by_id = {str(r.get("id")): r for r in records}
 
     if user.get("role") == "admin":
-        regions = set(_load_persisted().keys()) | set(PEER_REVIEW_ASSIGNMENT_CONFIGS.keys())
+        regions = {_norm(g["region"]) for g in catalog.list_peer_review_groups()}
         ids = []
         for region in regions:
             assignment = _region_assignment(records, region, onboarded_usernames) or {}
@@ -182,44 +179,37 @@ def assigned_records(records, user, onboarded_usernames):
 # ---------------------------------------------------------------- review payloads
 
 def build_review_payload(answers: dict, user: dict, record: dict) -> dict:
-    """Validate answers (keyed by DB column) and return a row for iaa_store.save_iaa_review."""
+    """Validate answers (keyed by question id) and return a review for iaa_store.save_iaa_review."""
     answers = answers or {}
-    payload = {
+    clean, missing = {}, []
+    for key, required in review_fields(record):
+        raw = str(answers.get(key) or "").strip()
+        if key.endswith("_comment") or key == "optional_comment":
+            clean[key] = raw[:5000]
+            if required and not raw:
+                missing.append(key)
+        elif raw in {"1", "2", "3", "4", "5"}:
+            clean[key] = int(raw)
+        else:
+            clean[key] = None
+            if required:
+                missing.append(key)
+    if missing:
+        raise ValueError(f"Please answer every required question ({len(missing)} missing).")
+    return {
         "annotation_id": record["id"],
         "reviewer_name": user["username"],
         "reviewer_region": user.get("region") or "",
         "annotation_creator": record.get("annotator_name") or "",
         "review_timestamp": now_iso(),
-        "editable": 0,
-        "completed": 1,
-        "admin_notes": None,
+        "answers": clean,
     }
-    missing = []
-    for column, required in REVIEW_FIELDS:
-        raw = str(answers.get(column) or "").strip()
-        if column.endswith("_comment") or column == "optional_comment":
-            payload[column] = raw or None
-            if required and not raw:
-                missing.append(column)
-        else:
-            if raw in {"1", "2", "3", "4", "5"}:
-                payload[column] = int(raw)
-            else:
-                payload[column] = None
-                if required:
-                    missing.append(column)
-    if missing:
-        raise ValueError(f"Please answer every required question ({len(missing)} missing).")
-    return payload
 
 
 def review_row_to_answers(row) -> dict:
     if not row:
         return {}
-    return {
-        column: ("" if row.get(column) is None else str(row.get(column)))
-        for column, _ in REVIEW_FIELDS
-    }
+    return {k: ("" if v is None else str(v)) for k, v in (row.get("answers") or {}).items()}
 
 
 initialize_peer_review_storage()

@@ -1,36 +1,37 @@
+"""
+Model calls via Groq's OpenAI-compatible chat API.
+
+Which models exist, their Groq model ids, any extra request parameters (e.g. reasoning
+settings) and the system prompt are all configured by admins in the database (catalog.py).
+"""
+
 import requests
 
-from config import KEYS, MODELS
+import catalog
+from config import KEYS
 
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
-SYSTEM_PROMPT = "Answer in no more than 150 words in English."
+TIMEOUT_SECONDS = 180
 
 _GROQ_API_KEY = KEYS.get("GROQ_API_KEY")
 
-# Per-model reasoning settings (see https://console.groq.com/docs/reasoning).
-# Both models still reason; these only keep the reasoning text out of the answer.
-_MODEL_PARAMS = {
-    # gpt-oss returns reasoning in a separate `reasoning` field by default; don't send it at all.
-    "gptoss": {"include_reasoning": False},
-    # Qwen's default "raw" format puts <think>...</think> inside the answer; hide it.
-    "qwen": {"reasoning_format": "hidden"},
-}
-
 
 def generate_output(model_key: str, prompt: str) -> str:
-    """Generate a response from one of the configured models via Groq."""
+    """Generate a response from a configured, active model."""
     if not _GROQ_API_KEY:
         raise RuntimeError("GROQ_API_KEY environment variable is not set.")
 
-    _label, model_id = MODELS[model_key]
-    payload = {
-        "model": model_id,
-        "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": prompt},
-        ],
-        **_MODEL_PARAMS.get(model_key, {}),
-    }
+    model = catalog.get_model(model_key)
+    if not model or not model["active"]:
+        raise LookupError("This model isn't available.")
+
+    messages = []
+    system_prompt = catalog.get_settings()["system_prompt"].strip()
+    if system_prompt:
+        messages.append({"role": "system", "content": system_prompt})
+    messages.append({"role": "user", "content": prompt})
+
+    payload = {**model["params"], "model": model["provider_model"], "messages": messages}
 
     response = requests.post(
         url=GROQ_URL,
@@ -39,7 +40,7 @@ def generate_output(model_key: str, prompt: str) -> str:
             "Content-Type": "application/json",
         },
         json=payload,
-        timeout=180,
+        timeout=TIMEOUT_SECONDS,
     )
     if not response.ok:
         # Surface Groq's error message (e.g. 429 rate limit) instead of a bare status code.

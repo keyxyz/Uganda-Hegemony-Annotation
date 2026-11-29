@@ -3,10 +3,11 @@ import { PageHeader } from "@/components/common"
 import { Badge } from "@/components/ui/badge"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { formatDate } from "@/lib/format"
-import { useUser } from "@/lib/session"
+import { useConfig, useUser } from "@/lib/session"
 
 export default function AccountPage() {
   const me = useUser()
+  const { data: config } = useConfig()
   return (
     <>
       <PageHeader title="Account settings" description="Your login details and annotator profile." />
@@ -45,7 +46,7 @@ export default function AccountPage() {
           </CardContent>
         </Card>
 
-        {me.role === "annotator" && (
+        {me.role === "annotator" && (config?.profile_fields.length ?? 0) > 0 && (
           <Card className="lg:col-span-3">
             <CardHeader>
               <CardTitle>Annotator profile</CardTitle>

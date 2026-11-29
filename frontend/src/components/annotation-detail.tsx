@@ -4,7 +4,7 @@ import { MarkdownText } from "@/components/common"
 import { Badge } from "@/components/ui/badge"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
-import { taggedAxes } from "@/lib/annotation"
+import { modelLabel, recordModelKeys, taggedAxes } from "@/lib/annotation"
 import type { AnnotationRecord, AppConfig, OutputBlock } from "@/lib/types"
 import { KIND_LABELS, KINDS } from "@/lib/types"
 
@@ -12,6 +12,7 @@ type DetailRecord = Pick<AnnotationRecord, "prompts" | "outputs" | "ground_truth
 
 /** Read-only view of an annotation: prompts, tagged model outputs, ground truth and references. */
 export function AnnotationDetail({ config, record }: { config: AppConfig; record: DetailRecord }) {
+  const models = recordModelKeys(config, record.outputs).map((key) => ({ key, label: modelLabel(config, key) }))
   return (
     <div className="space-y-6">
       <Card>
@@ -28,15 +29,15 @@ export function AnnotationDetail({ config, record }: { config: AppConfig; record
         </CardContent>
       </Card>
 
-      <Tabs defaultValue={config.models[0]?.key}>
+      <Tabs defaultValue={models[0]?.key}>
         <TabsList>
-          {config.models.map((m) => (
+          {models.map((m) => (
             <TabsTrigger key={m.key} value={m.key}>
               {m.label}
             </TabsTrigger>
           ))}
         </TabsList>
-        {config.models.map((m) => (
+        {models.map((m) => (
           <TabsContent key={m.key} value={m.key} className="mt-4">
             <div className="grid gap-4 lg:grid-cols-2">
               {KINDS.map((k) => (

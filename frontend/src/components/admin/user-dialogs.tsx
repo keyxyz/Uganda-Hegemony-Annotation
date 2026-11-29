@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react"
 import { useMutation, useQueryClient } from "@tanstack/react-query"
 import { CheckIcon, CopyIcon, RefreshCwIcon } from "lucide-react"
+import { Link } from "react-router"
 import { toast } from "sonner"
 
 import { Spinner } from "@/components/common"
@@ -223,6 +224,15 @@ export function AddUserDialog({
                     ))}
                   </SelectContent>
                 </Select>
+                {config && config.regions.length === 0 && (
+                  <FieldDescription className="text-xs">
+                    No regions yet — add them under{" "}
+                    <Link to="/admin/regions" className="text-primary underline">
+                      Configuration › Regions
+                    </Link>
+                    .
+                  </FieldDescription>
+                )}
               </Field>
             </div>
             <Field orientation="horizontal" className="justify-between rounded-lg border p-3">

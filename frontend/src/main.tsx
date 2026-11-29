@@ -15,6 +15,11 @@ const AdminAnnotationsPage = lazy(() => import("@/routes/admin-annotations"))
 const AdminDashboardPage = lazy(() => import("@/routes/admin-dashboard"))
 const AdminUsersPage = lazy(() => import("@/routes/admin-users"))
 const AdminPromptsPage = lazy(() => import("@/routes/admin-prompts"))
+const AdminRegionsPage = lazy(() => import("@/routes/admin-regions"))
+const AdminModelsPage = lazy(() => import("@/routes/admin-models"))
+const AdminAxesPage = lazy(() => import("@/routes/admin-axes"))
+const AdminPeerReviewGroupsPage = lazy(() => import("@/routes/admin-peer-review-groups"))
+const AdminSettingsPage = lazy(() => import("@/routes/admin-settings"))
 import AnnotatePage from "@/routes/annotate"
 import AnnotationViewPage from "@/routes/annotation-view"
 import ExamplesPage from "@/routes/examples"
@@ -89,6 +94,15 @@ const router = createBrowserRouter([
               },
               { path: "/admin/users", element: <AdminUsersPage />, handle: h({ crumb: "Users" }) },
               { path: "/admin/prompts", element: <AdminPromptsPage />, handle: h({ crumb: "Prompt bank" }) },
+              { path: "/admin/regions", element: <AdminRegionsPage />, handle: h({ crumb: "Regions" }) },
+              { path: "/admin/models", element: <AdminModelsPage />, handle: h({ crumb: "Models" }) },
+              { path: "/admin/axes", element: <AdminAxesPage />, handle: h({ crumb: "Axes" }) },
+              {
+                path: "/admin/peer-review-groups",
+                element: <AdminPeerReviewGroupsPage />,
+                handle: h({ crumb: "Peer-review groups" }),
+              },
+              { path: "/admin/settings", element: <AdminSettingsPage />, handle: h({ crumb: "Settings" }) },
             ],
           },
           { path: "*", element: <NotFoundPage />, handle: h({ crumb: "Not found" }) },

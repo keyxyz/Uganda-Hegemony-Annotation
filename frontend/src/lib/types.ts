@@ -51,12 +51,35 @@ export interface AnnotationSummary {
   editable?: boolean
 }
 
+/** An axis of hegemony, configured by admins (Admin > Axes). */
+export interface Axis {
+  key: string
+  label: string
+  description: string
+  look_for: string[]
+  example: string
+  active: boolean
+}
+
+export interface ProfileField {
+  key: string
+  label: string
+  /** Empty = free text. */
+  options: string[]
+}
+
+/** Study configuration from GET /api/config (everything here is edited by admins). */
 export interface AppConfig {
+  /** Active regions. */
   regions: string[]
-  axes: { key: string; label: string }[]
-  models: { key: string; label: string; review_prefix: string }[]
-  profile_fields: { key: string; label: string; options: string[] }[]
-  resource_links: { label: string; url: string }[]
+  /** All axes, including inactive ones (needed to label old tags). */
+  axes: Axis[]
+  mechanisms: { name: string; description: string }[]
+  /** All models, including inactive ones (needed to label old outputs). */
+  models: { key: string; label: string; active: boolean }[]
+  profile_fields: ProfileField[]
+  /** 0 = no limit. */
+  ground_truth_words: { min: number; max: number }
 }
 
 export type Role = "admin" | "annotator"

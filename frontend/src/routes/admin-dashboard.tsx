@@ -2,13 +2,14 @@ import { useQuery } from "@tanstack/react-query"
 import {
   BarChart3Icon,
   CheckCircle2Icon,
+  CircleIcon,
   ClipboardCheckIcon,
   DownloadIcon,
   FileCheck2Icon,
   FilesIcon,
   HourglassIcon,
-  UsersIcon,
   MessageSquareTextIcon,
+  UsersIcon,
 } from "lucide-react"
 import { Link } from "react-router"
 import { Area, AreaChart, Bar, BarChart, CartesianGrid, XAxis, YAxis } from "recharts"
@@ -31,6 +32,55 @@ import { api } from "@/lib/api"
 import { formatDate, initials, STATUS_LABELS } from "@/lib/format"
 import type { Status } from "@/lib/types"
 import { cn } from "@/lib/utils"
+
+const SETUP_STEPS: { key: keyof AdminStats["setup"]; label: string; hint: string; to: string }[] = [
+  { key: "regions", label: "Add regions", hint: "Annotators belong to a region.", to: "/admin/regions" },
+  { key: "models", label: "Add models", hint: "The LLMs annotators query.", to: "/admin/models" },
+  { key: "axes", label: "Add axes of hegemony", hint: "What annotators tag (you can import a JSON file).", to: "/admin/axes" },
+  { key: "active_prompts", label: "Publish prompts", hint: "Annotators pick prompts from the prompt bank.", to: "/admin/prompts" },
+  { key: "annotators", label: "Create annotator accounts", hint: "Each needs a region.", to: "/admin/users" },
+]
+
+/** Shown until every required piece of configuration exists. */
+function SetupChecklist({ setup }: { setup: AdminStats["setup"] }) {
+  const done = SETUP_STEPS.filter((s) => setup[s.key] > 0).length
+  if (done === SETUP_STEPS.length) return null
+  return (
+    <Card className="border-primary/30 bg-primary/5">
+      <CardHeader>
+        <CardTitle>Finish setting up the study</CardTitle>
+        <CardDescription>
+          {done} of {SETUP_STEPS.length} done. Annotators can start once everything below is ticked.
+        </CardDescription>
+      </CardHeader>
+      <CardContent>
+        <ol className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+          {SETUP_STEPS.map((step) => {
+            const ok = setup[step.key] > 0
+            return (
+              <li key={step.key}>
+                <Link
+                  to={step.to}
+                  className="flex items-start gap-2.5 rounded-lg border bg-background p-3 text-sm transition-colors hover:border-primary/40"
+                >
+                  {ok ? (
+                    <CheckCircle2Icon className="mt-0.5 size-4 shrink-0 text-success" />
+                  ) : (
+                    <CircleIcon className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
+                  )}
+                  <span>
+                    <span className={cn("font-medium", ok && "text-muted-foreground line-through")}>{step.label}</span>
+                    <span className="block text-xs text-muted-foreground">{step.hint}</span>
+                  </span>
+                </Link>
+              </li>
+            )
+          })}
+        </ol>
+      </CardContent>
+    </Card>
+  )
+}
 
 interface AdminStats {
   totals: {
@@ -55,6 +105,7 @@ interface AdminStats {
   daily: { date: string; count: number; cumulative: number }[]
   top_annotators: { username: string; annotations: number }[]
   peer_reviews: { region: string; reviewers: { reviewer: string; completed: number }[] }[]
+  setup: { regions: number; models: number; axes: number; active_prompts: number; annotators: number }
 }
 
 const regionChartConfig = {
@@ -156,9 +207,11 @@ export default function AdminDashboardPage() {
     <div className="space-y-6">
       <PageHeader
         title="Dashboard"
-        description="Annotation progress across Uganda's four regions, expert review status and peer review."
+        description="Annotation progress by region, expert review status and peer review."
         actions={actions}
       />
+
+      <SetupChecklist setup={data.setup} />
 
       <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
         <StatCard

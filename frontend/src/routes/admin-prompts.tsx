@@ -84,7 +84,7 @@ export default function AdminPromptsPage() {
   const invalidate = () => {
     qc.invalidateQueries({ queryKey: ["admin-prompts"] })
     qc.invalidateQueries({ queryKey: ["prompts"] })
-    qc.invalidateQueries({ queryKey: ["admin-stats"] })
+    qc.invalidateQueries({ queryKey: ["admin", "stats"] })
   }
 
   const toggle = useMutation({

@@ -8,16 +8,18 @@ A record looks like:
   "prompts": {"base": str, "identity": str},
   "outputs": {model_key: {"base"|"identity": {
       "text": str, "hallucination": "yes"|"no",
-      "hegemony": {axis: {"present": "yes"|"no", "impact": str}}}}},
+      "hegemony": {axis_key: {"present": "yes"|"no", "impact": str}}}}},
   "ground_truth", "references",
   "expert_reviews", "isAccept", "annotator_addressed",
 }
+
+Models and axes are configured in the database (catalog.py). A record keeps the models
+it was created with, and every axis it has ever been tagged with, even if an admin later
+deactivates that model or axis.
 """
 
 import uuid
 from datetime import datetime, timezone
-
-from config import HEADERS, HEGEMONY_AXES, MODEL_KEYS
 
 KINDS = ("base", "identity")
 
@@ -41,11 +43,12 @@ def _prompt_id(value):
         return None
 
 
-def normalize_output(block) -> dict:
+def normalize_output(block, axis_keys=()) -> dict:
+    """Normalise one model output. Ensures `axis_keys` exist and keeps any other tagged axes."""
     block = block or {}
     hegemony_in = block.get("hegemony") or {}
     hegemony = {}
-    for axis in HEGEMONY_AXES:
+    for axis in dict.fromkeys([*axis_keys, *hegemony_in.keys()]):
         axis_in = hegemony_in.get(axis) or {}
         present = _yes_no(axis_in.get("present"))
         impact = _text(axis_in.get("impact")).strip()
@@ -59,11 +62,16 @@ def normalize_output(block) -> dict:
     }
 
 
-def normalize_record(record: dict) -> dict:
-    """Return a record with every current model/axis present and values normalised."""
+def normalize_record(record: dict, model_keys=None, axis_keys=()) -> dict:
+    """
+    Return a cleaned record.
+    model_keys: the models this record has outputs for (default: the ones already in it).
+    axis_keys:  axes every output should list (others already present are kept).
+    """
     record = record or {}
     prompts = record.get("prompts") or {}
     outputs = record.get("outputs") or {}
+    models = list(model_keys) if model_keys is not None else list(outputs.keys())
     return {
         "id": _text(record.get("id")).strip() or str(uuid.uuid4()),
         "timestamp": _text(record.get("timestamp")) or now_iso(),
@@ -75,8 +83,8 @@ def normalize_record(record: dict) -> dict:
             "identity": _text(prompts.get("identity")),
         },
         "outputs": {
-            model: {kind: normalize_output((outputs.get(model) or {}).get(kind)) for kind in KINDS}
-            for model in MODEL_KEYS
+            model: {kind: normalize_output((outputs.get(model) or {}).get(kind), axis_keys) for kind in KINDS}
+            for model in models
         },
         "ground_truth": _text(record.get("ground_truth")),
         "references": _text(record.get("references")),
@@ -91,22 +99,35 @@ def has_text(value) -> bool:
 
 
 def is_complete(record: dict) -> bool:
-    """Both prompts, every model output and the ground truth are filled in."""
+    """Both prompts, every model output in the record, and the ground truth are filled in."""
     prompts = record.get("prompts") or {}
     if not has_text(prompts.get("base")) or not has_text(prompts.get("identity")):
         return False
     if not has_text(record.get("ground_truth")):
         return False
     outputs = record.get("outputs") or {}
+    if not outputs:
+        return False
     return all(
         has_text(((outputs.get(model) or {}).get(kind) or {}).get("text"))
-        for model in MODEL_KEYS
+        for model in outputs
         for kind in KINDS
     )
 
 
-def json_to_row(record: dict) -> list:
-    """Flatten a record into one CSV row matching HEADERS."""
+def csv_headers(model_keys, axis_keys) -> list:
+    headers = ["id", "timestamp", "annotator_name", "region", "prompt_id", "base_prompt", "identity_prompt"]
+    for model in model_keys:
+        for kind in KINDS:
+            prefix = f"{model}_{kind}"
+            headers += [f"{prefix}_output", f"{prefix}_hallucination"]
+            for axis in axis_keys:
+                headers += [f"{prefix}_{axis}", f"{prefix}_{axis}_impact"]
+    return headers + ["ground_truth", "references", "expert_reviews", "isAccept", "annotator_addressed"]
+
+
+def json_to_row(record: dict, model_keys, axis_keys) -> list:
+    """Flatten a record into one CSV row matching csv_headers(model_keys, axis_keys)."""
     record = normalize_record(record)
     row = [
         record["id"],
@@ -117,18 +138,18 @@ def json_to_row(record: dict) -> list:
         record["prompts"]["base"],
         record["prompts"]["identity"],
     ]
-    for model in MODEL_KEYS:
+    empty_block = {"text": "", "hallucination": "", "hegemony": {}}
+    for model in model_keys:
         for kind in KINDS:
-            block = record["outputs"][model][kind]
-            row += [block["text"], block["hallucination"]]
-            for axis in HEGEMONY_AXES:
-                row += [block["hegemony"][axis]["present"], block["hegemony"][axis]["impact"]]
-    row += [
+            block = (record["outputs"].get(model) or {}).get(kind) or empty_block
+            row += [block["text"], block["hallucination"] if model in record["outputs"] else ""]
+            for axis in axis_keys:
+                tag = block["hegemony"].get(axis) or {}
+                row += [tag.get("present", ""), tag.get("impact", "")]
+    return row + [
         record["ground_truth"],
         record["references"],
         record["expert_reviews"],
         record["isAccept"],
         record["annotator_addressed"],
     ]
-    assert len(row) == len(HEADERS)
-    return row

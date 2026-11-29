@@ -103,8 +103,8 @@ function ExpertReviewForm({ record, status }: { record: AnnotationRecord; status
     onSuccess: () => {
       toast.success("Review saved")
       queryClient.invalidateQueries({ queryKey: ["annotation", record.id] })
-      queryClient.invalidateQueries({ queryKey: ["admin-annotations"] })
-      queryClient.invalidateQueries({ queryKey: ["admin-stats"] })
+      queryClient.invalidateQueries({ queryKey: ["admin", "annotations"] })
+      queryClient.invalidateQueries({ queryKey: ["admin", "stats"] })
     },
     onError: (err) => toast.error("Couldn't save review", { description: errorMessage(err) }),
   })

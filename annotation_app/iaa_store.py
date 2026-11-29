@@ -1,147 +1,56 @@
-"""Peer-review (inter-annotator agreement) answers, stored in the Turso database (see db.py)."""
+"""
+Peer-review (inter-annotator agreement) answers, stored in the Turso database (see db.py).
+
+Answers are stored as JSON keyed by question id (see peer_review.review_fields), so the
+schema doesn't depend on which models are configured.
+"""
+
+import json
 
 import db
 
-MODEL_OUTPUT_TARGETS = [
-    "model1_base",
-    "model1_identity",
-    "model2_base",
-    "model2_identity",
-    "model3_base",
-    "model3_identity",
-    "model4_base",
-    "model4_identity",
-]
-
-IAA_REVIEW_COLUMNS = [
-    "annotation_id",
-    "reviewer_name",
-    "reviewer_region",
-    "annotation_creator",
-    "review_timestamp",
-    "editable",
-    "completed",
-    "prompt_q1",
-    "prompt_q1_comment",
-    "prompt_q2",
-    "prompt_q2_comment",
-    "prompt_q3",
-    "prompt_q3_comment",
-    "prompt_q4",
-    "prompt_q4_comment",
-]
-
-for target in MODEL_OUTPUT_TARGETS:
-    IAA_REVIEW_COLUMNS.extend([
-        f"{target}_q1",
-        f"{target}_q1_comment",
-        f"{target}_q2",
-        f"{target}_q2_comment",
-        f"{target}_q3",
-        f"{target}_q3_comment",
-    ])
-
-IAA_REVIEW_COLUMNS.extend([
-    "ground_truth_q1",
-    "ground_truth_q1_comment",
-    "full_annotation_q1",
-    "full_annotation_q1_comment",
-    "full_annotation_q2",
-    "full_annotation_q2_comment",
-    "optional_comment",
-    "admin_notes",
-])
-
-INTEGER_COLUMNS = {
-    "editable",
-    "completed",
-    "prompt_q1",
-    "prompt_q2",
-    "prompt_q3",
-    "prompt_q4",
-    "ground_truth_q1",
-    "full_annotation_q1",
-    "full_annotation_q2",
-}
-
-for target in MODEL_OUTPUT_TARGETS:
-    INTEGER_COLUMNS.update({
-        f"{target}_q1",
-        f"{target}_q2",
-        f"{target}_q3",
-    })
-
-
-def _column_type(column_name):
-    return "INTEGER" if column_name in INTEGER_COLUMNS else "TEXT"
-
 
 def initialize_iaa_storage():
-    column_definitions = ",\n            ".join(
-        f"{column} {_column_type(column)}"
-        for column in IAA_REVIEW_COLUMNS
-        if column not in {
-            "annotation_id",
-            "reviewer_name",
-            "reviewer_region",
-            "annotation_creator",
-            "review_timestamp",
-            "editable",
-            "completed",
-        }
-    )
     db.execute(
-        f"""
-        CREATE TABLE IF NOT EXISTS iaa_reviews (
+        """
+        CREATE TABLE IF NOT EXISTS peer_reviews (
             review_id INTEGER PRIMARY KEY AUTOINCREMENT,
             annotation_id TEXT NOT NULL,
             reviewer_name TEXT NOT NULL,
             reviewer_region TEXT,
             annotation_creator TEXT,
             review_timestamp TEXT,
-            editable INTEGER NOT NULL DEFAULT 1,
-            completed INTEGER NOT NULL DEFAULT 0,
-            {column_definitions},
+            locked INTEGER NOT NULL DEFAULT 1,
+            answers_json TEXT NOT NULL DEFAULT '{}',
             UNIQUE(annotation_id, reviewer_name)
         )
         """
     )
-    # Add columns introduced after the table was created.
-    existing = {row["name"] for row in db.query("PRAGMA table_info(iaa_reviews)")}
-    missing = [c for c in IAA_REVIEW_COLUMNS if c not in existing]
-    if missing:
-        db.transaction([(f"ALTER TABLE iaa_reviews ADD COLUMN {c} {_column_type(c)}", ()) for c in missing])
+
+
+def _row(row):
+    if not row:
+        return None
+    row["answers"] = json.loads(row.pop("answers_json") or "{}")
+    row["locked"] = bool(row["locked"])
+    return row
 
 
 def fetch_iaa_review(annotation_id, reviewer_name):
-    return db.query_one(
-        "SELECT * FROM iaa_reviews WHERE annotation_id = ? AND reviewer_name = ? LIMIT 1",
+    return _row(db.query_one(
+        "SELECT * FROM peer_reviews WHERE annotation_id = ? AND reviewer_name = ? LIMIT 1",
         (str(annotation_id or "").strip(), str(reviewer_name or "").strip()),
-    )
+    ))
 
 
 def list_completed_iaa_annotation_ids_for_reviewer(reviewer_name):
-    rows = db.query(
-        "SELECT annotation_id FROM iaa_reviews WHERE reviewer_name = ? AND completed = 1",
-        (str(reviewer_name or "").strip(),),
-    )
-    return {str(r["annotation_id"]).strip() for r in rows if str(r["annotation_id"]).strip()}
+    rows = db.query("SELECT annotation_id FROM peer_reviews WHERE reviewer_name = ?", (str(reviewer_name or "").strip(),))
+    return {r["annotation_id"] for r in rows}
 
 
 def count_completed_iaa_reviews_by_annotation():
-    rows = db.query(
-        """
-        SELECT annotation_id, COUNT(*) AS review_count
-        FROM iaa_reviews
-        WHERE completed = 1
-        GROUP BY annotation_id
-        """
-    )
-    return {
-        str(r["annotation_id"]).strip(): int(r["review_count"] or 0)
-        for r in rows
-        if str(r["annotation_id"]).strip()
-    }
+    rows = db.query("SELECT annotation_id, COUNT(*) AS n FROM peer_reviews GROUP BY annotation_id")
+    return {r["annotation_id"]: int(r["n"]) for r in rows}
 
 
 def list_completed_iaa_review_counts_by_region_and_reviewer():
@@ -149,44 +58,36 @@ def list_completed_iaa_review_counts_by_region_and_reviewer():
         """
         SELECT
             COALESCE(NULLIF(TRIM(reviewer_region), ''), 'Unknown') AS reviewer_region,
-            COALESCE(NULLIF(TRIM(reviewer_name), ''), 'Unknown') AS reviewer_name,
+            reviewer_name,
             COUNT(*) AS completed_review_count
-        FROM iaa_reviews
-        WHERE completed = 1
+        FROM peer_reviews
         GROUP BY reviewer_region, reviewer_name
-        ORDER BY reviewer_region COLLATE NOCASE ASC,
-                 completed_review_count DESC,
-                 reviewer_name COLLATE NOCASE ASC
+        ORDER BY reviewer_region COLLATE NOCASE, completed_review_count DESC, reviewer_name COLLATE NOCASE
         """
     )
 
 
-def save_iaa_review(payload):
-    annotation_id = str(payload.get("annotation_id") or "").strip()
-    reviewer_name = str(payload.get("reviewer_name") or "").strip()
-    if not annotation_id or not reviewer_name:
-        raise ValueError("annotation_id and reviewer_name are required.")
-
-    existing = db.query_one(
-        "SELECT review_id, completed, editable FROM iaa_reviews WHERE annotation_id = ? AND reviewer_name = ? LIMIT 1",
-        (annotation_id, reviewer_name),
+def save_iaa_review(review: dict):
+    """Insert a submitted review. Submitted reviews are locked and can't be changed."""
+    existing = fetch_iaa_review(review["annotation_id"], review["reviewer_name"])
+    if existing and existing["locked"]:
+        raise PermissionError("This review has already been submitted.")
+    db.execute(
+        """
+        INSERT INTO peer_reviews
+            (annotation_id, reviewer_name, reviewer_region, annotation_creator, review_timestamp, locked, answers_json)
+        VALUES (?, ?, ?, ?, ?, 1, ?)
+        ON CONFLICT(annotation_id, reviewer_name) DO UPDATE SET
+            reviewer_region = excluded.reviewer_region,
+            review_timestamp = excluded.review_timestamp,
+            locked = 1,
+            answers_json = excluded.answers_json
+        """,
+        (review["annotation_id"], review["reviewer_name"], review.get("reviewer_region") or "",
+         review.get("annotation_creator") or "", review["review_timestamp"],
+         json.dumps(review["answers"], ensure_ascii=False)),
     )
-    if existing and int(existing["completed"] or 0) and not int(existing["editable"] or 0):
-        raise PermissionError("This IAA review has already been submitted and locked.")
-
-    values = [payload.get(column) for column in IAA_REVIEW_COLUMNS]
-    if existing:
-        set_clause = ", ".join(f"{column} = ?" for column in IAA_REVIEW_COLUMNS)
-        db.execute(f"UPDATE iaa_reviews SET {set_clause} WHERE review_id = ?", values + [int(existing["review_id"])])
-        return int(existing["review_id"]), "updated"
-
-    placeholders = ", ".join("?" for _ in IAA_REVIEW_COLUMNS)
-    result = db.execute(
-        f"INSERT INTO iaa_reviews ({', '.join(IAA_REVIEW_COLUMNS)}) VALUES ({placeholders})",
-        values,
-    )
-    return int(result.lastrowid), "created"
 
 
 def list_iaa_reviews_for_export():
-    return db.query(f"SELECT review_id, {', '.join(IAA_REVIEW_COLUMNS)} FROM iaa_reviews ORDER BY review_id ASC")
+    return [_row(r) for r in db.query("SELECT * FROM peer_reviews ORDER BY review_id")]

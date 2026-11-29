@@ -20,8 +20,7 @@ import { Separator } from "@/components/ui/separator"
 import { Switch } from "@/components/ui/switch"
 import { Textarea } from "@/components/ui/textarea"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
-import { AXIS_REFERENCE_BY_KEY } from "@/content/references"
-import type { AppConfig, OutputBlock } from "@/lib/types"
+import type { Axis, OutputBlock } from "@/lib/types"
 import { cn } from "@/lib/utils"
 
 export function OutputPanel({
@@ -37,7 +36,7 @@ export function OutputPanel({
   title: string
   prompt: string
   block: OutputBlock
-  axes: AppConfig["axes"]
+  axes: Axis[]
   generating: boolean
   readOnly: boolean
   onGenerate: () => void
@@ -131,7 +130,7 @@ export function OutputPanel({
             {axes.map((axis) => (
               <AxisRow
                 key={axis.key}
-                axisKey={axis.key}
+                description={axis.description}
                 label={axis.label}
                 present={block.hegemony[axis.key]?.present === "yes"}
                 impact={block.hegemony[axis.key]?.impact ?? ""}
@@ -167,7 +166,7 @@ export function OutputPanel({
 }
 
 function AxisRow({
-  axisKey,
+  description,
   label,
   present,
   impact,
@@ -175,7 +174,7 @@ function AxisRow({
   onToggle,
   onImpact,
 }: {
-  axisKey: string
+  description: string
   label: string
   present: boolean
   impact: string
@@ -184,7 +183,6 @@ function AxisRow({
   onImpact: (text: string) => void
 }) {
   const id = useId()
-  const ref = AXIS_REFERENCE_BY_KEY[axisKey]
   return (
     <li className={cn("px-4 py-3 transition-colors", present && "bg-primary/5")}>
       <div className="flex items-center justify-between gap-3">
@@ -192,14 +190,14 @@ function AxisRow({
           <Label htmlFor={id} className={cn("text-sm font-normal leading-snug", present && "font-medium")}>
             {label}
           </Label>
-          {ref && (
+          {description && (
             <Tooltip>
               <TooltipTrigger asChild>
                 <button type="button" className="text-muted-foreground hover:text-foreground" aria-label={`About ${label}`}>
                   <InfoIcon className="size-3.5" />
                 </button>
               </TooltipTrigger>
-              <TooltipContent className="max-w-sm text-xs leading-relaxed">{ref.summary}</TooltipContent>
+              <TooltipContent className="max-w-sm text-xs leading-relaxed">{description}</TooltipContent>
             </Tooltip>
           )}
         </div>

@@ -1,5 +1,5 @@
 """
-Uganda Hegemony Annotation portal — JSON API + the built React app.
+Cultural hegemony annotation portal — JSON API + the built React app.
 
 All data endpoints live under /api. Every other path serves the single-page app
 from ../frontend/dist (run `npm run build` in ../frontend), so client-side routes
@@ -15,27 +15,13 @@ from functools import wraps
 from flask import Flask, Response, g, jsonify, request, send_from_directory, session
 from werkzeug.middleware.proxy_fix import ProxyFix
 
+import catalog
 import db
 import prompts_store
 import users_store
 from annotation_db import delete_records, get_record, load_annotation_records, save_record
-from config import (
-    BASE_DIR,
-    EXAMPLE_ANNOTATION_IDS,
-    FRONTEND_DIST_DIR,
-    HEADERS,
-    HEGEMONY_AXIS_LABELS,
-    HEGEMONY_AXES,
-    KEYS,
-    SESSION_COOKIE_SECURE,
-    MODEL_REVIEW_PREFIXES,
-    MODELS,
-    PROFILE_FIELDS,
-    REGIONS,
-    RESOURCE_LINKS,
-)
+from config import BASE_DIR, FRONTEND_DIST_DIR, KEYS, SESSION_COOKIE_SECURE
 from iaa_store import (
-    IAA_REVIEW_COLUMNS,
     count_completed_iaa_reviews_by_annotation,
     fetch_iaa_review,
     initialize_iaa_storage,
@@ -52,7 +38,7 @@ from peer_review import (
     is_accepted,
     review_row_to_answers,
 )
-from storage import is_complete, json_to_row, normalize_record, now_iso
+from storage import csv_headers, is_complete, json_to_row, normalize_record, now_iso
 
 PEER_REVIEW_GUIDELINES_PDF = "Inter-Annotator-Review-Guidelines.pdf"
 
@@ -219,23 +205,22 @@ def api_health():
 
 @app.get("/api/config")
 def api_config():
-    user = g.user
-    onboarded = bool(user and (user["role"] == "admin" or user["onboarded"]))
+    """Study configuration for the frontend. Models are listed without their provider ids
+    (annotators are blind to which model is which)."""
+    settings = catalog.get_settings()
     return jsonify({
-        "regions": REGIONS,
-        "axes": [{"key": k, "label": HEGEMONY_AXIS_LABELS[k]} for k in HEGEMONY_AXES],
-        "models": [
-            {"key": k, "label": label, "review_prefix": MODEL_REVIEW_PREFIXES[k]}
-            for k, (label, _id) in MODELS.items()
+        "regions": catalog.active_region_names(),
+        "axes": [
+            {k: a[k] for k in ("key", "label", "description", "look_for", "example", "active")}
+            for a in catalog.list_axes()
         ],
-        "profile_fields": [
-            {"key": k, "label": label, "options": options} for k, (label, options) in PROFILE_FIELDS.items()
-        ],
-        "resource_links": [
-            {"label": link["label"], "url": link["url"]}
-            for link in RESOURCE_LINKS
-            if onboarded or not link.get("onboarded_only")
-        ],
+        "mechanisms": [{"name": m["name"], "description": m["description"]} for m in catalog.list_mechanisms()],
+        "models": [{"key": m["key"], "label": m["label"], "active": m["active"]} for m in catalog.list_models()],
+        "profile_fields": settings["profile_fields"],
+        "ground_truth_words": {
+            "min": settings["ground_truth_min_words"],
+            "max": settings["ground_truth_max_words"],
+        },
     })
 
 
@@ -316,23 +301,30 @@ def api_get_annotation(annotation_id):
         raise ApiError("You can only open your own annotations.", 403)
     review_counts = count_completed_iaa_reviews_by_annotation()
     return jsonify({
-        "record": normalize_record(record),
+        "record": normalize_record(record, axis_keys=catalog.active_axis_keys()),
         "status": _acceptance_status(record.get("isAccept")),
         "editable": _can_edit(record, user, review_counts),
         "peer_review_count": review_counts.get(annotation_id, 0),
     })
 
 
-def _record_from_payload(data, base=None):
-    """Merge the editable parts of a client payload onto `base` (an existing record or a new one)."""
+def _record_from_payload(data, base=None, model_keys=None):
+    """
+    Merge the editable parts of a client payload onto `base` (an existing record or a new one).
+    Outputs are limited to the record's models (`model_keys` for a new record), and every
+    active axis is listed in each output.
+    """
     record = dict(base or {})
-    record["outputs"] = data.get("outputs") or {}
+    existing = (base or {}).get("outputs") or {}
+    models = list(model_keys) if model_keys is not None else list(existing)
+    incoming = data.get("outputs") or {}
+    record["outputs"] = {m: incoming.get(m) or existing.get(m) or {} for m in models}
     record["ground_truth"] = data.get("ground_truth") or ""
     record["references"] = data.get("references") or ""
     if base and _acceptance_status(base.get("isAccept")) == "needs_restructuring":
         addressed = str(data.get("annotator_addressed") or "").strip().lower()
         record["annotator_addressed"] = addressed if addressed in ("yes", "no") else ""
-    return record
+    return normalize_record(record, axis_keys=catalog.active_axis_keys())
 
 
 @app.post("/api/annotations")
@@ -342,7 +334,7 @@ def api_create_annotation():
     region = g.user.get("region")
     if g.user["role"] == "admin":
         region = data.get("region") or region
-    if region not in REGIONS:
+    if region not in catalog.active_region_names():
         raise ApiError("Choose a region for this annotation." if g.user["role"] == "admin"
                        else "Your account has no region; ask an admin to set one.")
     prompt = prompts_store.get_prompt(data.get("prompt_id"))
@@ -358,7 +350,11 @@ def api_create_annotation():
     taken = sum(1 for r in records if r.get("prompt_id") == prompt["id"])
     if prompt["max_annotations"] and taken >= prompt["max_annotations"]:
         raise ApiError("This prompt already has enough annotations. Pick another one.", 409)
-    record = _record_from_payload(data)
+    model_keys = [m["key"] for m in catalog.list_models(include_inactive=False)]
+    if not model_keys:
+        raise ApiError("No models are configured yet. Ask an admin to add one.", 409)
+    # The record keeps the models that were active when it was created.
+    record = _record_from_payload(data, model_keys=model_keys)
     record.update({
         "id": "", "timestamp": now_iso(), "annotator_name": g.user["username"], "region": region,
         "prompt_id": prompt["id"],
@@ -384,13 +380,13 @@ def api_update_annotation(annotation_id):
 @app.post("/api/generate/<model>")
 @login_required()
 def api_generate(model):
-    if model not in MODELS:
-        raise ApiError("Unknown model.", 404)
     prompt = str(_json().get("prompt") or "").strip()
     if not prompt:
         raise ApiError("The prompt is empty.")
     try:
         return jsonify({"text": generate_output(model, prompt)})
+    except LookupError as e:
+        raise ApiError(str(e), 404)
     except Exception as e:
         print(f"❌ {model} generation failed: {e}")
         raise ApiError(str(e), 502)
@@ -399,9 +395,10 @@ def api_generate(model):
 @app.get("/api/examples")
 def api_examples():
     records = load_annotation_records()
-    if EXAMPLE_ANNOTATION_IDS:
+    pinned = catalog.get_settings()["example_annotation_ids"]
+    if pinned:
         by_id = {r.get("id"): r for r in records}
-        selected = [by_id[i] for i in EXAMPLE_ANNOTATION_IDS if i in by_id]
+        selected = [by_id[i] for i in pinned if i in by_id]
     else:
         complete = [r for r in records if is_complete(r)]
         selected = list(reversed(complete[-5:]))
@@ -653,8 +650,20 @@ def api_admin_annotations():
 @app.get("/api/admin/annotations.csv")
 @admin_required
 def api_admin_annotations_csv():
-    rows = [json_to_row(r) for r, _ in _filtered_admin_records()]
-    return _csv_response(HEADERS, rows, f"annotations_{datetime.now():%Y%m%d_%H%M%S}.csv")
+    records = [r for r, _ in _filtered_admin_records()]
+    # Columns: every configured model/axis (in admin order), plus any only found in old records.
+    model_keys = [m["key"] for m in catalog.list_models()]
+    axis_keys = [a["key"] for a in catalog.list_axes()]
+    for r in records:
+        for model, kinds in (r.get("outputs") or {}).items():
+            if model not in model_keys:
+                model_keys.append(model)
+            for block in (kinds or {}).values():
+                for axis in (block or {}).get("hegemony") or {}:
+                    if axis not in axis_keys:
+                        axis_keys.append(axis)
+    rows = [json_to_row(r, model_keys, axis_keys) for r in records]
+    return _csv_response(csv_headers(model_keys, axis_keys), rows, f"annotations_{datetime.now():%Y%m%d_%H%M%S}.csv")
 
 
 @app.put("/api/admin/annotations/<annotation_id>/review")
@@ -688,9 +697,11 @@ def api_admin_delete():
 @app.get("/api/admin/peer-reviews.csv")
 @admin_required
 def api_admin_peer_reviews_csv():
-    columns = ["review_id"] + list(IAA_REVIEW_COLUMNS)
-    rows = [[row.get(c) for c in columns] for row in list_iaa_reviews_for_export()]
-    return _csv_response(columns, rows, "peer_reviews.csv")
+    reviews = list_iaa_reviews_for_export()
+    base = ["review_id", "annotation_id", "reviewer_name", "reviewer_region", "annotation_creator", "review_timestamp"]
+    answer_keys = list(dict.fromkeys(k for r in reviews for k in r["answers"]))
+    rows = [[r.get(c) for c in base] + [r["answers"].get(k) for k in answer_keys] for r in reviews]
+    return _csv_response(base + answer_keys, rows, "peer_reviews.csv")
 
 
 @app.get("/api/admin/stats")
@@ -699,8 +710,14 @@ def api_admin_stats():
     records = load_annotation_records()
     users = [u for u in users_store.list_users() if u["role"] == "annotator"]
 
-    per_region = {r: {"region": r, "annotations": 0, "reviewed": 0, "accepted": 0,
-                      "annotators": 0, "active_annotators": set()} for r in REGIONS}
+    def bucket_for(name):
+        return {"region": name, "annotations": 0, "reviewed": 0, "accepted": 0,
+                "annotators": 0, "active_annotators": set()}
+
+    per_region = {r["name"]: bucket_for(r["name"]) for r in catalog.list_regions()}
+    for r in records:  # regions that only appear in older records
+        if r.get("region") and r["region"] not in per_region:
+            per_region[r["region"]] = bucket_for(r["region"])
     for u in users:
         if u.get("region") in per_region:
             per_region[u["region"]]["annotators"] += 1
@@ -743,12 +760,188 @@ def api_admin_stats():
             "prompts": len(prompts_store.list_prompts()),
             "active_prompts": sum(1 for p in prompts_store.list_prompts() if p["active"]),
         },
+        # What still needs configuring before annotators can work.
+        "setup": {
+            "regions": len(catalog.active_region_names()),
+            "models": len(catalog.list_models(include_inactive=False)),
+            "axes": len(catalog.active_axis_keys()),
+            "active_prompts": sum(1 for p in prompts_store.list_prompts() if p["active"]),
+            "annotators": len(users),
+        },
         "status_counts": {s: status_counts.get(s, 0) for s in ("pending", "accepted", "needs_restructuring", "rejected")},
         "regions": [{**v, "active_annotators": len(v["active_annotators"])} for v in per_region.values()],
         "daily": progress,
         "top_annotators": [{"username": u, "annotations": c} for u, c in by_annotator.most_common(10) if u],
         "peer_reviews": [{"region": k, "reviewers": v} for k, v in sorted(peer.items())],
     })
+
+
+# ============================================================ admin: configuration
+
+def _model_used(key):
+    return any(key in (r.get("outputs") or {}) for r in load_annotation_records())
+
+
+def _tagged_axis_keys():
+    """Axis keys tagged "yes" in at least one annotation."""
+    used = set()
+    for r in load_annotation_records():
+        for kinds in (r.get("outputs") or {}).values():
+            for block in (kinds or {}).values():
+                for key, tag in ((block or {}).get("hegemony") or {}).items():
+                    if (tag or {}).get("present") == "yes":
+                        used.add(key)
+    return used
+
+
+def _not_found(fn):
+    try:
+        return fn()
+    except LookupError as e:
+        raise ApiError(str(e), 404)
+
+
+@app.get("/api/admin/regions")
+@admin_required
+def api_admin_regions():
+    items = [{**r, **catalog.region_usage(r["name"])} for r in catalog.list_regions()]
+    return jsonify({"items": items})
+
+
+@app.post("/api/admin/regions")
+@admin_required
+def api_admin_create_region():
+    catalog.create_region(_json().get("name"))
+    return jsonify({"ok": True}), 201
+
+
+@app.patch("/api/admin/regions/<int:region_id>")
+@admin_required
+def api_admin_update_region(region_id):
+    _not_found(lambda: catalog.update_region(region_id, _json()))
+    return jsonify({"ok": True})
+
+
+@app.delete("/api/admin/regions/<int:region_id>")
+@admin_required
+def api_admin_delete_region(region_id):
+    _not_found(lambda: catalog.delete_region(region_id))
+    return jsonify({"ok": True})
+
+
+@app.get("/api/admin/models")
+@admin_required
+def api_admin_models():
+    used = set()
+    for r in load_annotation_records():
+        used.update((r.get("outputs") or {}).keys())
+    return jsonify({"items": [{**m, "used": m["key"] in used} for m in catalog.list_models()]})
+
+
+@app.post("/api/admin/models")
+@admin_required
+def api_admin_create_model():
+    catalog.create_model(_json())
+    return jsonify({"ok": True}), 201
+
+
+@app.patch("/api/admin/models/<key>")
+@admin_required
+def api_admin_update_model(key):
+    _not_found(lambda: catalog.update_model(key, _json()))
+    return jsonify({"ok": True})
+
+
+@app.delete("/api/admin/models/<key>")
+@admin_required
+def api_admin_delete_model(key):
+    _not_found(lambda: catalog.delete_model(key, used=_model_used(key)))
+    return jsonify({"ok": True})
+
+
+@app.get("/api/admin/axes")
+@admin_required
+def api_admin_axes():
+    used = _tagged_axis_keys()
+    return jsonify({
+        "items": [{**a, "used": a["key"] in used} for a in catalog.list_axes()],
+        "mechanisms": catalog.list_mechanisms(),
+    })
+
+
+@app.post("/api/admin/axes")
+@admin_required
+def api_admin_create_axis():
+    catalog.create_axis(_json())
+    return jsonify({"ok": True}), 201
+
+
+@app.patch("/api/admin/axes/<key>")
+@admin_required
+def api_admin_update_axis(key):
+    _not_found(lambda: catalog.update_axis(key, _json()))
+    return jsonify({"ok": True})
+
+
+@app.delete("/api/admin/axes/<key>")
+@admin_required
+def api_admin_delete_axis(key):
+    _not_found(lambda: catalog.delete_axis(key, used=key in _tagged_axis_keys()))
+    return jsonify({"ok": True})
+
+
+@app.put("/api/admin/mechanisms")
+@admin_required
+def api_admin_replace_mechanisms():
+    catalog.replace_mechanisms(_json().get("items"))
+    return jsonify({"items": catalog.list_mechanisms()})
+
+
+@app.post("/api/admin/framework/import")
+@admin_required
+def api_admin_import_framework():
+    return jsonify(catalog.import_framework(_json()))
+
+
+@app.get("/api/admin/settings")
+@admin_required
+def api_admin_settings():
+    return jsonify({"settings": catalog.get_settings()})
+
+
+@app.put("/api/admin/settings")
+@admin_required
+def api_admin_update_settings():
+    return jsonify({"settings": catalog.update_settings(_json(), g.user["username"])})
+
+
+@app.get("/api/admin/peer-review-groups")
+@admin_required
+def api_admin_peer_review_groups():
+    groups = {g_["region"]: g_ for g_ in catalog.list_peer_review_groups()}
+    annotators = [u for u in users_store.list_users() if u["role"] == "annotator"]
+    items = []
+    for r in catalog.list_regions():
+        group = groups.get(r["name"])
+        items.append({
+            "region": r["name"],
+            "active": r["active"],
+            "seed": group["seed"] if group else "",
+            "quotas": group["quotas"] if group else {},
+            "annotators": [
+                {"username": u["username"], "onboarded": u["onboarded"], "active": u["active"]}
+                for u in annotators if u.get("region") == r["name"]
+            ],
+        })
+    return jsonify({"items": items})
+
+
+@app.put("/api/admin/peer-review-groups/<path:region>")
+@admin_required
+def api_admin_save_peer_review_group(region):
+    known = {u["username"] for u in users_store.list_users() if u["role"] == "annotator" and u.get("region") == region}
+    _not_found(lambda: catalog.save_peer_review_group(region, _json(), known))
+    return jsonify({"ok": True})
 
 
 # ============================================================ admin: users

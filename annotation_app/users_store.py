@@ -11,8 +11,9 @@ import re
 
 from werkzeug.security import check_password_hash, generate_password_hash
 
+import catalog
 import db
-from config import KEYS, PROFILE_FIELDS, REGIONS
+from config import KEYS
 from storage import now_iso
 
 ROLES = ("admin", "annotator")
@@ -59,7 +60,12 @@ def _row_to_user(row) -> dict:
     user["profile"] = json.loads(user.pop("profile_json") or "{}")
     for flag in ("onboarded", "active", "must_change_password"):
         user[flag] = bool(user[flag])
-    user["profile_complete"] = user["role"] == "admin" or bool(user.get("profile_completed_at"))
+    # Complete = every *currently configured* profile question is answered, so questions an
+    # admin adds later are asked at the annotator's next login.
+    fields = catalog.get_settings()["profile_fields"]
+    user["profile_complete"] = user["role"] == "admin" or all(
+        str(user["profile"].get(f["key"]) or "").strip() for f in fields
+    )
     return user
 
 
@@ -85,9 +91,12 @@ def _validate_password(password: str):
 
 
 def _validate_region(role: str, region):
-    if role == "annotator" and region not in REGIONS:
-        raise ValueError(f"Region must be one of: {', '.join(REGIONS)}.")
-    if role == "admin" and region not in (None, "", *REGIONS):
+    regions = catalog.active_region_names()
+    if role == "annotator" and region not in regions:
+        if not regions:
+            raise ValueError("Add a region under Admin > Regions before creating annotators.")
+        raise ValueError(f"Region must be one of: {', '.join(regions)}.")
+    if role == "admin" and region not in (None, "", *regions):
         raise ValueError("Invalid region.")
 
 
@@ -154,13 +163,13 @@ def change_own_password(username, current_password, new_password):
 
 def save_profile(username, profile: dict) -> dict:
     clean = {}
-    for field, (label, options) in PROFILE_FIELDS.items():
-        value = str((profile or {}).get(field) or "").strip()
+    for field in catalog.get_settings()["profile_fields"]:
+        value = str((profile or {}).get(field["key"]) or "").strip()
         if not value:
-            raise ValueError(f"{label} is required.")
-        if options and value not in options:
-            raise ValueError(f"Invalid value for {label}.")
-        clean[field] = value[:200]
+            raise ValueError(f"{field['label']} is required.")
+        if field["options"] and value not in field["options"]:
+            raise ValueError(f"Invalid value for {field['label']}.")
+        clean[field["key"]] = value[:200]
     db.execute(
         "UPDATE users SET profile_json = ?, profile_completed_at = COALESCE(profile_completed_at, ?) WHERE username = ?",
         (json.dumps(clean, ensure_ascii=False), now_iso(), username),
