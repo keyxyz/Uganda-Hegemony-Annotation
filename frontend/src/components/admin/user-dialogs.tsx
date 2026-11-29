@@ -239,7 +239,7 @@ export function AddUserDialog({
               <div className="space-y-0.5">
                 <FieldLabel htmlFor="new-onboarded">Onboarded</FieldLabel>
                 <FieldDescription className="text-xs">
-                  Onboarded annotators can do peer review and see the timesheet.
+                  Onboarded annotators can do peer review.
                 </FieldDescription>
               </div>
               <Switch id="new-onboarded" checked={onboarded} onCheckedChange={setOnboarded} />

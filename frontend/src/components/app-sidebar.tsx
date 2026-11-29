@@ -97,7 +97,7 @@ function NavGroup({ label, items }: { label: string; items: NavItem[] }) {
 
 export function AppSidebar() {
   const { data: me } = useMe()
-  const links = RESOURCE_LINKS.filter((l) => !l.onboardedOnly || me?.role === "admin" || me?.onboarded)
+  const links = RESOURCE_LINKS
 
   const workspace: NavItem[] = [
     { title: "Prompts", to: "/prompts", icon: ListTodoIcon },

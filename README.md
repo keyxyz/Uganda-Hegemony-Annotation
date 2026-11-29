@@ -75,7 +75,7 @@ Nothing study-specific is hard-coded: admins configure it under **Configuration*
 | **Peer-review groups** | Per region, which onboarded annotators review each other and how many of each one's accepted annotations are reviewed. |
 | **Settings** | The system prompt sent to every model, the ground-truth word range, the annotator profile questions (asked on first login, and at next login when you add one), and annotations pinned on the *Examples* page. |
 
-Deactivating a model or axis hides it from new work; existing annotations keep their data. The sidebar's external links (guidelines, training video, timesheet) are in `frontend/src/content/links.ts`.
+Deactivating a model or axis hides it from new work; existing annotations keep their data. The sidebar's external links (annotation and peer-review guidelines) are in `frontend/src/content/links.ts`.
 
 ---
 
