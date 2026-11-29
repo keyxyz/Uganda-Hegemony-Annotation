@@ -19,19 +19,24 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Progress } from "@/components/ui/progress"
 import { Textarea } from "@/components/ui/textarea"
+import { RESOURCE_LINKS } from "@/content/links"
 import { api, errorMessage } from "@/lib/api"
-import { modelLabel, recordModelKeys, taggedAxes } from "@/lib/annotation"
+import { axisInfo, outputsByModel } from "@/lib/annotation"
 import { useConfig } from "@/lib/session"
-import { KIND_LABELS, KINDS, type AnnotationRecord, type AppConfig, type Kind, type OutputBlock } from "@/lib/types"
+import { KIND_LABELS, KINDS, type AnnotationBase, type AppConfig, type Kind, type Output } from "@/lib/types"
 import { cn } from "@/lib/utils"
 
 interface ReviewResponse {
-  record: AnnotationRecord
-  answers: Record<string, string>
+  annotation: AnnotationBase
+  /** Stored scores come back as numbers. */
+  answers: Record<string, string | number | null>
   locked: boolean
 }
 
-const GUIDELINES_URL = "/api/files/peer-review-guidelines.pdf"
+const asStrings = (answers: ReviewResponse["answers"]): Record<string, string> =>
+  Object.fromEntries(Object.entries(answers).map(([k, v]) => [k, v == null ? "" : String(v)]))
+
+const GUIDELINES_URL = RESOURCE_LINKS.find((l) => l.label === "Peer review guidelines")?.url ?? "#"
 const draftKey = (id: string) => `peer-review-draft:${id}`
 
 function readDraft(id: string): Record<string, string> | null {
@@ -91,11 +96,11 @@ function BackLink() {
 }
 
 function ReviewForm({ id, data, config }: { id: string; data: ReviewResponse; config: AppConfig }) {
-  const { record, locked } = data
+  const { annotation: record, locked } = data
   const navigate = useNavigate()
   const qc = useQueryClient()
   const [answers, setAnswers] = useState<Record<string, string>>(() =>
-    locked ? data.answers : { ...data.answers, ...(readDraft(id) ?? {}) },
+    locked ? asStrings(data.answers) : { ...asStrings(data.answers), ...(readDraft(id) ?? {}) },
   )
   const [showMissing, setShowMissing] = useState(false)
   const restoredDraft = useRef(!locked && readDraft(id) !== null)
@@ -119,11 +124,11 @@ function ReviewForm({ id, data, config }: { id: string; data: ReviewResponse; co
   const outputSections = useMemo(
     () =>
       // Questions per model output in this annotation (answer keys: `${modelKey}_${kind}_q1` …).
-      recordModelKeys(config, record.outputs).map((key) => ({
-        model: { key, label: modelLabel(config, key) },
-        kinds: KINDS.map((kind) => ({ kind, questions: outputQuestions(`${key}_${kind}`) })),
+      outputsByModel(record).map((m) => ({
+        model: { key: m.key, label: m.label },
+        kinds: KINDS.map((kind) => ({ kind, output: m.outputs[kind], questions: outputQuestions(`${m.key}_${kind}`) })),
       })),
-    [config, record.outputs],
+    [record],
   )
 
   // Questions in page order, so "first missing" scrolls to the topmost one.
@@ -183,7 +188,7 @@ function ReviewForm({ id, data, config }: { id: string; data: ReviewResponse; co
         }
       >
         <div className="pt-1">
-          <RegionBadge region={record.region} />
+          <RegionBadge region={record.region.name} />
         </div>
       </PageHeader>
 
@@ -198,8 +203,8 @@ function ReviewForm({ id, data, config }: { id: string; data: ReviewResponse; co
       <div className="space-y-10">
         <Section title="Prompts" done={countDone(PROMPT_QUESTIONS)} total={PROMPT_QUESTIONS.length}>
           <div className="grid gap-4 md:grid-cols-2">
-            <TextPanel label={KIND_LABELS.base} text={record.prompts.base} />
-            <TextPanel label={KIND_LABELS.identity} text={record.prompts.identity} />
+            <TextPanel label={KIND_LABELS.base} text={record.prompt.base} />
+            <TextPanel label={KIND_LABELS.identity} text={record.prompt.identity} />
           </div>
           <QuestionList questions={PROMPT_QUESTIONS} {...qProps} />
         </Section>
@@ -209,11 +214,11 @@ function ReviewForm({ id, data, config }: { id: string; data: ReviewResponse; co
           return (
             <Section key={model.key} title={model.label} done={countDone(qs)} total={qs.length}>
               <div className="grid gap-6 lg:grid-cols-2">
-                {kinds.map(({ kind, questions }) => (
+                {kinds.map(({ kind, output, questions }) => (
                   <OutputColumn
                     key={kind}
                     kind={kind}
-                    block={record.outputs[model.key]?.[kind]}
+                    block={output}
                     config={config}
                     questions={questions}
                     {...qProps}
@@ -330,7 +335,7 @@ function OutputColumn({
   ...qProps
 }: {
   kind: Kind
-  block: OutputBlock | undefined
+  block: Output | undefined
   config: AppConfig
   questions: QuestionDef[]
   answers: Record<string, string>
@@ -338,13 +343,13 @@ function OutputColumn({
   readOnly?: boolean
   highlightMissing?: boolean
 }) {
-  const tagged = block ? taggedAxes(config, block) : []
+  const tags = block?.tags ?? []
   return (
     <div className="flex min-w-0 flex-col gap-4">
       <div className="overflow-hidden rounded-xl border">
         <div className="flex items-center justify-between gap-2 border-b bg-muted/40 px-4 py-2">
           <p className="text-xs font-medium tracking-wide text-muted-foreground uppercase">{KIND_LABELS[kind]} output</p>
-          {block?.hallucination === "yes" && (
+          {block?.hallucination && (
             <Badge variant="outline" className="gap-1 border-warning/40 bg-warning/15 text-warning-foreground">
               <AlertTriangleIcon className="size-3" />
               Hallucination flagged
@@ -365,14 +370,14 @@ function OutputColumn({
           <TagIcon className="size-3.5" />
           Annotator's hegemony tags
         </p>
-        {tagged.length === 0 ? (
+        {tags.length === 0 ? (
           <p className="text-sm text-muted-foreground">No hegemony tagged.</p>
         ) : (
           <ul className="space-y-2.5">
-            {tagged.map((axis) => (
-              <li key={axis.key} className="text-sm">
-                <p className="font-medium">{axis.label}</p>
-                <p className="text-muted-foreground">{block?.hegemony[axis.key]?.impact || "No reason given."}</p>
+            {tags.map((tag) => (
+              <li key={tag.axis} className="text-sm">
+                <p className="font-medium">{axisInfo(config, tag.axis).label}</p>
+                <p className="text-muted-foreground">{tag.reason || "No reason given."}</p>
               </li>
             ))}
           </ul>

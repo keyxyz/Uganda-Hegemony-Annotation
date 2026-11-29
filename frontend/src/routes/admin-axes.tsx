@@ -265,7 +265,7 @@ function AxisForm({ axis, onClose, onSaved }: { axis: AdminAxis | null; onClose:
 
   const save = useMutation({
     mutationFn: () => {
-      const body = { label, description, look_for: lookFor, example }
+      const body = { label, description, look_for: lookFor.split("\n"), example }
       return axis ? api.patch(`/admin/axes/${axis.key}`, body) : api.post("/admin/axes", { ...body, key: effectiveKey })
     },
     onSuccess: () => {

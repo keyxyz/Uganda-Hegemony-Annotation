@@ -9,21 +9,22 @@ import { Button } from "@/components/ui/button"
 import { Card, CardContent } from "@/components/ui/card"
 import { Progress } from "@/components/ui/progress"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import { RESOURCE_LINKS } from "@/content/links"
 import { api, ApiError } from "@/lib/api"
 import { formatDate } from "@/lib/format"
 
 export interface PeerReviewItem {
   id: string
   region: string
-  annotator_name: string | null
+  annotator: string | null
   base_prompt: string
-  timestamp: string
+  created_at: string
   reviewed: boolean
 }
 
 type Filter = "todo" | "done" | "all"
 
-const GUIDELINES_URL = "/api/files/peer-review-guidelines.pdf"
+const GUIDELINES_URL = RESOURCE_LINKS.find((l) => l.label === "Peer review guidelines")?.url ?? "#"
 
 export default function PeerReviewQueuePage() {
   const [filter, setFilter] = useState<Filter>("todo")
@@ -139,8 +140,8 @@ export default function PeerReviewQueuePage() {
                   <div className="min-w-0 flex-1 space-y-1.5">
                     <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                       <RegionBadge region={item.region} />
-                      <span>{formatDate(item.timestamp)}</span>
-                      {item.annotator_name && <span>· by {item.annotator_name}</span>}
+                      <span>{formatDate(item.created_at)}</span>
+                      {item.annotator && <span>· by {item.annotator}</span>}
                       {item.reviewed && (
                         <Badge variant="outline" className="gap-1 border-success/30 bg-success/10 text-success-foreground">
                           <CheckCircle2Icon className="size-3" />

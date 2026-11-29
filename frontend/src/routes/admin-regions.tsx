@@ -45,7 +45,7 @@ interface Region {
 export default function AdminRegionsPage() {
   const [editing, setEditing] = useState<Region | "new" | null>(null)
   const [deleting, setDeleting] = useState<Region | null>(null)
-  const invalidate = useInvalidateConfig(["admin-regions"], ["admin", "users"], ["admin-peer-review-groups"])
+  const invalidate = useInvalidateConfig(["admin-regions"], ["admin", "users"], ["admin", "peer-review-groups"])
 
   const q = useQuery({
     queryKey: ["admin-regions"],

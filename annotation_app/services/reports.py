@@ -164,7 +164,7 @@ def stats() -> dict:
     status_counts = {r["status"]: r["n"] for r in db.query("SELECT status, COUNT(*) AS n FROM annotations GROUP BY status")}
     regions = db.query(
         """
-        SELECT r.name AS region,
+        SELECT r.id AS region_id, r.name AS region,
                (SELECT COUNT(*) FROM annotations a WHERE a.region_id = r.id) AS annotations,
                (SELECT COUNT(*) FROM annotations a WHERE a.region_id = r.id AND a.status <> 'pending') AS reviewed,
                (SELECT COUNT(*) FROM annotations a WHERE a.region_id = r.id AND a.status = 'accepted') AS accepted,

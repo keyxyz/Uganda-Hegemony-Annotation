@@ -151,7 +151,7 @@ export function AddUserDialog({
         username: username.trim(),
         password,
         role,
-        region: region || null,
+        region_id: region ? Number(region) : null,
         onboarded,
       }),
     onSuccess: (res) => {
@@ -218,8 +218,8 @@ export function AddUserDialog({
                   </SelectTrigger>
                   <SelectContent>
                     {config?.regions.map((r) => (
-                      <SelectItem key={r} value={r}>
-                        {r}
+                      <SelectItem key={r.id} value={String(r.id)}>
+                        {r.name}
                       </SelectItem>
                     ))}
                   </SelectContent>
@@ -282,13 +282,13 @@ export function EditUserDialog({
   useEffect(() => {
     if (user) {
       setRole(user.role)
-      setRegion(user.region ?? "")
+      setRegion(user.region_id ? String(user.region_id) : "")
       setError(null)
     }
   }, [user])
 
   const save = useMutation({
-    mutationFn: () => api.patch<{ user: User }>(`/admin/users/${encodeURIComponent(user!.username)}`, { role, region }),
+    mutationFn: () => api.patch<{ user: User }>(`/admin/users/${user!.id}`, { role, region_id: region ? Number(region) : null }),
     onSuccess: (res) => {
       qc.invalidateQueries({ queryKey: ["admin"] })
       toast.success(`Updated ${res.user.username}`)
@@ -334,8 +334,8 @@ export function EditUserDialog({
                 </SelectTrigger>
                 <SelectContent>
                   {config?.regions.map((r) => (
-                    <SelectItem key={r} value={r}>
-                      {r}
+                    <SelectItem key={r.id} value={String(r.id)}>
+                      {r.name}
                     </SelectItem>
                   ))}
                 </SelectContent>
@@ -379,7 +379,7 @@ export function ResetPasswordDialog({
   }, [user])
 
   const reset = useMutation({
-    mutationFn: () => api.patch<{ user: User }>(`/admin/users/${encodeURIComponent(user!.username)}`, { password }),
+    mutationFn: () => api.patch<{ user: User }>(`/admin/users/${user!.id}`, { password }),
     onSuccess: (res) => {
       qc.invalidateQueries({ queryKey: ["admin"] })
       onClose()

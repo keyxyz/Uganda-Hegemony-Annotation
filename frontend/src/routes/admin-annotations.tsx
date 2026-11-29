@@ -64,13 +64,13 @@ const STATUS_FILTERS: { value: string; label: string }[] = [
   { value: "pending", label: STATUS_LABELS.pending },
   { value: "reviewed", label: "Reviewed (any outcome)" },
   { value: "accepted", label: STATUS_LABELS.accepted },
-  { value: "needs_restructuring", label: STATUS_LABELS.needs_restructuring },
+  { value: "needs_changes", label: STATUS_LABELS.needs_changes },
   { value: "rejected", label: STATUS_LABELS.rejected },
 ]
 
-const CHIP_STATUSES: Status[] = ["pending", "accepted", "needs_restructuring", "rejected"]
+const CHIP_STATUSES: Status[] = ["pending", "accepted", "needs_changes", "rejected"]
 
-const FILTER_KEYS = ["prompt_id", "annotator", "region", "status", "onboarded", "incomplete", "sort", "page"] as const
+const FILTER_KEYS = ["prompt_id", "annotator", "region_id", "status", "onboarded", "incomplete", "sort", "page"] as const
 
 export default function AdminAnnotationsPage() {
   const [params, setParams] = useSearchParams()
@@ -81,7 +81,7 @@ export default function AdminAnnotationsPage() {
   const filters = {
     prompt_id: params.get("prompt_id") ?? "",
     annotator: params.get("annotator") ?? "",
-    region: params.get("region") ?? "",
+    region_id: params.get("region_id") ?? "",
     status: params.get("status") ?? "",
     onboarded: params.get("onboarded") ?? "",
     incomplete: params.get("incomplete") ?? "",
@@ -111,7 +111,7 @@ export default function AdminAnnotationsPage() {
   const filterQuery = {
     prompt_id: filters.prompt_id,
     annotator: filters.annotator,
-    region: filters.region,
+    region_id: filters.region_id,
     status: filters.status,
     onboarded: filters.onboarded,
     incomplete: filters.incomplete,
@@ -213,15 +213,15 @@ export default function AdminAnnotationsPage() {
             />
           </div>
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:flex lg:flex-wrap">
-            <Select value={filters.region || ALL} onValueChange={(v) => update({ region: v === ALL ? "" : v })}>
+            <Select value={filters.region_id || ALL} onValueChange={(v) => update({ region_id: v === ALL ? "" : v })}>
               <SelectTrigger aria-label="Region" className="w-full lg:w-36">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value={ALL}>All regions</SelectItem>
                 {config?.regions.map((r) => (
-                  <SelectItem key={r} value={r}>
-                    {r}
+                  <SelectItem key={r.id} value={String(r.id)}>
+                    {r.name}
                   </SelectItem>
                 ))}
               </SelectContent>
@@ -384,15 +384,15 @@ export default function AdminAnnotationsPage() {
                   >
                     <TableCell className="pl-3" onClick={(e) => e.stopPropagation()}>
                       <Checkbox
-                        aria-label={`Select annotation by ${row.annotator_name}`}
+                        aria-label={`Select annotation by ${row.annotator}`}
                         checked={selected.has(row.id)}
                         onCheckedChange={(on) => toggle(row.id, on === true)}
                       />
                     </TableCell>
-                    <TableCell className="text-muted-foreground tabular-nums">{formatDate(row.timestamp)}</TableCell>
+                    <TableCell className="text-muted-foreground tabular-nums">{formatDate(row.created_at)}</TableCell>
                     <TableCell>
                       <div className="flex items-center gap-1.5">
-                        <span className="font-medium">{row.annotator_name || "—"}</span>
+                        <span className="font-medium">{row.annotator || "—"}</span>
                         {row.onboarded === false && (
                           <Tooltip>
                             <TooltipTrigger asChild>

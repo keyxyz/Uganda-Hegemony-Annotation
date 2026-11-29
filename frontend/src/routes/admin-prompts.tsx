@@ -346,7 +346,7 @@ function PromptForm({
   const save = useMutation({
     mutationFn: () => {
       const payload = toPayload(values)
-      if (!existing) return api.post("/admin/prompts", payload)
+      if (!existing) return api.post("/admin/prompts", { items: [payload] })
       const { base_prompt, identity_prompt, ...rest } = payload
       return api.patch(`/admin/prompts/${existing.id}`, locked ? rest : { base_prompt, identity_prompt, ...rest })
     },
@@ -477,9 +477,9 @@ function ImportDialog({
   }
 
   const submit = useMutation({
-    mutationFn: () => api.post<{ items: AdminPrompt[] }>("/admin/prompts", { items: rows.map(toPayload) }),
+    mutationFn: () => api.post<{ created: number }>("/admin/prompts", { items: rows.map(toPayload) }),
     onSuccess: (d) => {
-      toast.success(`Imported ${d.items.length} prompt${d.items.length === 1 ? "" : "s"}`)
+      toast.success(`Imported ${d.created} prompt${d.created === 1 ? "" : "s"}`)
       onImported()
       reset()
       onOpenChange(false)

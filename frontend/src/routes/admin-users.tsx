@@ -75,16 +75,16 @@ export default function AdminUsersPage() {
   const [credentials, setCredentials] = useState<{ title: string; username: string; password: string } | null>(null)
 
   const patch = useMutation({
-    mutationFn: ({ username, body }: { username: string; body: Record<string, unknown> }) =>
-      api.patch<{ user: User }>(`/admin/users/${encodeURIComponent(username)}`, body),
+    mutationFn: ({ user, body }: { user: User; body: Record<string, unknown> }) =>
+      api.patch<{ user: User }>(`/admin/users/${user.id}`, body),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["admin"] }),
     onError: (err) => toast.error(errorMessage(err)),
   })
 
   const del = useMutation({
-    mutationFn: (username: string) => api.delete(`/admin/users/${encodeURIComponent(username)}`),
-    onSuccess: (_res, username) => {
-      toast.success(`Deleted ${username}`)
+    mutationFn: (user: User) => api.delete(`/admin/users/${user.id}`),
+    onSuccess: (_res, user) => {
+      toast.success(`Deleted ${user.username}`)
       setDeleting(null)
       qc.invalidateQueries({ queryKey: ["admin"] })
     },
@@ -117,7 +117,7 @@ export default function AdminUsersPage() {
   }, [users, search, region, tab])
 
   const toggleFlag = (user: User, body: Record<string, unknown>, message: string) =>
-    patch.mutate({ username: user.username, body }, { onSuccess: () => toast.success(message) })
+    patch.mutate({ user, body }, { onSuccess: () => toast.success(message) })
 
   return (
     <div className="space-y-5">
@@ -159,8 +159,8 @@ export default function AdminUsersPage() {
             <SelectContent>
               <SelectItem value={ALL}>All regions</SelectItem>
               {config?.regions.map((r) => (
-                <SelectItem key={r} value={r}>
-                  {r}
+                <SelectItem key={r.id} value={r.name}>
+                  {r.name}
                 </SelectItem>
               ))}
             </SelectContent>
@@ -378,7 +378,7 @@ export default function AdminUsersPage() {
               disabled={del.isPending}
               onClick={(e) => {
                 e.preventDefault()
-                if (deleting) del.mutate(deleting.username)
+                if (deleting) del.mutate(deleting)
               }}
             >
               {del.isPending && <Spinner />}

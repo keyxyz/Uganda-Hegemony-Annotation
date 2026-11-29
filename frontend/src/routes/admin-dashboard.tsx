@@ -28,7 +28,7 @@ import {
 } from "@/components/ui/chart"
 import { Progress } from "@/components/ui/progress"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
-import { api } from "@/lib/api"
+import { api, toQuery } from "@/lib/api"
 import { formatDate, initials, STATUS_LABELS } from "@/lib/format"
 import type { Status } from "@/lib/types"
 import { cn } from "@/lib/utils"
@@ -95,6 +95,7 @@ interface AdminStats {
   }
   status_counts: Record<Status, number>
   regions: {
+    region_id: number
     region: string
     annotations: number
     reviewed: number
@@ -119,10 +120,10 @@ const progressChartConfig = {
   count: { label: "Added that day", color: "var(--chart-4)" },
 } satisfies ChartConfig
 
-const STATUS_ORDER: Status[] = ["accepted", "needs_restructuring", "rejected", "pending"]
+const STATUS_ORDER: Status[] = ["accepted", "needs_changes", "rejected", "pending"]
 const STATUS_BAR: Record<Status, string> = {
   accepted: "bg-success",
-  needs_restructuring: "bg-warning",
+  needs_changes: "bg-warning",
   rejected: "bg-destructive",
   pending: "bg-muted-foreground/40",
 }
@@ -409,7 +410,10 @@ export default function AdminDashboardPage() {
                 {data.regions.map((r) => (
                   <TableRow key={r.region}>
                     <TableCell className="pl-4 font-medium">
-                      <Link to={`/admin/annotations?region=${encodeURIComponent(r.region)}`} className="hover:underline">
+                      <Link
+                        to={`/admin/annotations${toQuery({ region_id: r.region_id })}`}
+                        className="hover:underline"
+                      >
                         {r.region}
                       </Link>
                     </TableCell>
