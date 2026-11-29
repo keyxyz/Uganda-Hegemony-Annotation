@@ -5,6 +5,7 @@ import { ThemeProvider } from "next-themes"
 import { createBrowserRouter, Navigate, RouterProvider } from "react-router"
 
 import "./index.css"
+import { RouteError } from "@/components/route-error"
 import { AppShell, FullPageSpinner, PublicOrApp, RequireAdmin, RequireAuth, type RouteHandle } from "@/components/app-layout"
 import { Toaster } from "@/components/ui/sonner"
 import { TooltipProvider } from "@/components/ui/tooltip"
@@ -49,63 +50,78 @@ function Home() {
 const h = (handle: RouteHandle) => handle
 
 const router = createBrowserRouter([
-  { path: "/login", element: <LoginPage /> },
-  { path: "/welcome", element: <WelcomePage /> },
   {
-    element: <PublicOrApp />,
+    // Catches anything that fails outside the app shell (login, welcome, public pages).
+    errorElement: <RouteError fullPage />,
     children: [
-      { path: "/references", element: <ReferencesPage />, handle: h({ crumb: "Axis reference" }) },
-      { path: "/examples", element: <ExamplesPage />, handle: h({ crumb: "Examples" }) },
-    ],
-  },
-  {
-    element: <RequireAuth />,
-    children: [
+      { path: "/login", element: <LoginPage /> },
+      { path: "/welcome", element: <WelcomePage /> },
       {
-        element: <AppShell />,
+        element: <PublicOrApp />,
         children: [
-          { index: true, element: <Home /> },
-          // One route for new (/annotate) and existing (/annotate/<id>) annotations, so the
-          // editor isn't remounted when a new annotation gets its id on first save.
-          { path: "/annotate/:id?", element: <AnnotatePage />, handle: h({ crumb: "Annotate" }) },
-          { path: "/annotations", element: <MyAnnotationsPage />, handle: h({ crumb: "My annotations" }) },
+          { path: "/references", element: <ReferencesPage />, handle: h({ crumb: "Axis reference" }) },
+          { path: "/examples", element: <ExamplesPage />, handle: h({ crumb: "Examples" }) },
+        ],
+      },
+      {
+        element: <RequireAuth />,
+        children: [
           {
-            path: "/annotations/:id",
-            element: <AnnotationViewPage />,
-            handle: h({ crumb: "Annotation", parent: { label: "My annotations", to: "/annotations" } }),
-          },
-          { path: "/prompts", element: <PromptsPage />, handle: h({ crumb: "Prompts" }) },
-          { path: "/peer-review", element: <PeerReviewQueuePage />, handle: h({ crumb: "Peer review" }) },
-          {
-            path: "/peer-review/:id",
-            element: <PeerReviewFormPage />,
-            handle: h({ crumb: "Review annotation", parent: { label: "Peer review", to: "/peer-review" } }),
-          },
-          { path: "/account", element: <AccountPage />, handle: h({ crumb: "Account settings" }) },
-          {
-            element: <RequireAdmin />,
+            element: <AppShell />,
             children: [
-              { path: "/admin", element: <AdminDashboardPage />, handle: h({ crumb: "Dashboard" }) },
-              { path: "/admin/annotations", element: <AdminAnnotationsPage />, handle: h({ crumb: "All annotations" }) },
               {
-                path: "/admin/annotations/:id",
-                element: <AnnotationViewPage />,
-                handle: h({ crumb: "Annotation", parent: { label: "All annotations", to: "/admin/annotations" } }),
+                // Errors in a page render here, inside the shell, so the sidebar stays usable.
+                errorElement: <RouteError />,
+                children: [
+                  { index: true, element: <Home /> },
+                  // /annotate without an id redirects to /prompts (annotations are started from there).
+                  { path: "/annotate/:id?", element: <AnnotatePage />, handle: h({ crumb: "Annotate" }) },
+                  { path: "/annotations", element: <MyAnnotationsPage />, handle: h({ crumb: "My annotations" }) },
+                  {
+                    path: "/annotations/:id",
+                    element: <AnnotationViewPage />,
+                    handle: h({ crumb: "Annotation", parent: { label: "My annotations", to: "/annotations" } }),
+                  },
+                  { path: "/prompts", element: <PromptsPage />, handle: h({ crumb: "Prompts" }) },
+                  { path: "/peer-review", element: <PeerReviewQueuePage />, handle: h({ crumb: "Peer review" }) },
+                  {
+                    path: "/peer-review/:id",
+                    element: <PeerReviewFormPage />,
+                    handle: h({ crumb: "Review annotation", parent: { label: "Peer review", to: "/peer-review" } }),
+                  },
+                  { path: "/account", element: <AccountPage />, handle: h({ crumb: "Account settings" }) },
+                  {
+                    element: <RequireAdmin />,
+                    children: [
+                      { path: "/admin", element: <AdminDashboardPage />, handle: h({ crumb: "Dashboard" }) },
+                      {
+                        path: "/admin/annotations",
+                        element: <AdminAnnotationsPage />,
+                        handle: h({ crumb: "All annotations" }),
+                      },
+                      {
+                        path: "/admin/annotations/:id",
+                        element: <AnnotationViewPage />,
+                        handle: h({ crumb: "Annotation", parent: { label: "All annotations", to: "/admin/annotations" } }),
+                      },
+                      { path: "/admin/users", element: <AdminUsersPage />, handle: h({ crumb: "Users" }) },
+                      { path: "/admin/prompts", element: <AdminPromptsPage />, handle: h({ crumb: "Prompt bank" }) },
+                      { path: "/admin/regions", element: <AdminRegionsPage />, handle: h({ crumb: "Regions" }) },
+                      { path: "/admin/models", element: <AdminModelsPage />, handle: h({ crumb: "Models" }) },
+                      { path: "/admin/axes", element: <AdminAxesPage />, handle: h({ crumb: "Axes" }) },
+                      {
+                        path: "/admin/peer-review-groups",
+                        element: <AdminPeerReviewGroupsPage />,
+                        handle: h({ crumb: "Peer-review groups" }),
+                      },
+                      { path: "/admin/settings", element: <AdminSettingsPage />, handle: h({ crumb: "Settings" }) },
+                    ],
+                  },
+                  { path: "*", element: <NotFoundPage />, handle: h({ crumb: "Not found" }) },
+                ],
               },
-              { path: "/admin/users", element: <AdminUsersPage />, handle: h({ crumb: "Users" }) },
-              { path: "/admin/prompts", element: <AdminPromptsPage />, handle: h({ crumb: "Prompt bank" }) },
-              { path: "/admin/regions", element: <AdminRegionsPage />, handle: h({ crumb: "Regions" }) },
-              { path: "/admin/models", element: <AdminModelsPage />, handle: h({ crumb: "Models" }) },
-              { path: "/admin/axes", element: <AdminAxesPage />, handle: h({ crumb: "Axes" }) },
-              {
-                path: "/admin/peer-review-groups",
-                element: <AdminPeerReviewGroupsPage />,
-                handle: h({ crumb: "Peer-review groups" }),
-              },
-              { path: "/admin/settings", element: <AdminSettingsPage />, handle: h({ crumb: "Settings" }) },
             ],
           },
-          { path: "*", element: <NotFoundPage />, handle: h({ crumb: "Not found" }) },
         ],
       },
     ],
