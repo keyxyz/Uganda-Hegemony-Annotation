@@ -1,8 +1,11 @@
 export class ApiError extends Error {
   status: number
-  constructor(message: string, status: number) {
+  /** The full error body, e.g. {error, annotation_id} for a 409 on starting a prompt twice. */
+  data: Record<string, unknown>
+  constructor(message: string, status: number, data: Record<string, unknown> = {}) {
     super(message)
     this.status = status
+    this.data = data
   }
 }
 
@@ -19,11 +22,12 @@ async function request<T>(method: Method, path: string, body?: unknown): Promise
   try {
     res = await fetch(`/api${path}`, init)
   } catch {
-    throw new ApiError("Can't reach the server. Is the Flask app running?", 0)
+    throw new ApiError("Can't reach the server. Is the backend running?", 0)
   }
   const data = await res.json().catch(() => ({}))
   if (!res.ok) {
-    throw new ApiError((data as { error?: string }).error || `Request failed (${res.status})`, res.status)
+    const body = data as Record<string, unknown>
+    throw new ApiError(String(body.error || `Request failed (${res.status})`), res.status, body)
   }
   return data as T
 }

@@ -18,7 +18,7 @@ type Filter = "all" | "draft" | Status
 const FILTERS: { value: Filter; label: string }[] = [
   { value: "all", label: "All" },
   { value: "draft", label: "In progress" },
-  { value: "needs_restructuring", label: "Needs changes" },
+  { value: "needs_changes", label: "Needs changes" },
   { value: "pending", label: "Awaiting review" },
   { value: "accepted", label: "Accepted" },
   { value: "rejected", label: "Rejected" },
@@ -50,7 +50,7 @@ export default function MyAnnotationsPage() {
       matches(i, filter) &&
       (!search || `${i.base_prompt} ${i.identity_prompt}`.toLowerCase().includes(search.toLowerCase())),
   )
-  const needsChanges = counts.needs_restructuring ?? 0
+  const needsChanges = counts.needs_changes ?? 0
 
   return (
     <>
@@ -87,10 +87,10 @@ export default function MyAnnotationsPage() {
         />
       ) : (
         <div className="space-y-4">
-          {needsChanges > 0 && filter !== "needs_restructuring" && (
+          {needsChanges > 0 && filter !== "needs_changes" && (
             <button
               type="button"
-              onClick={() => setFilter("needs_restructuring")}
+              onClick={() => setFilter("needs_changes")}
               className="flex w-full items-center justify-between gap-3 rounded-xl border border-warning/50 bg-warning/10 px-4 py-3 text-left text-sm"
             >
               <span>
@@ -134,7 +134,7 @@ export default function MyAnnotationsPage() {
                       <div className="min-w-0 flex-1 space-y-1.5">
                         <p className="line-clamp-2 text-sm font-medium">{item.base_prompt || "Untitled annotation"}</p>
                         <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                          <span>{formatDate(item.timestamp)}</span>
+                          <span>{formatDate(item.created_at)}</span>
                           {item.complete ? (
                             <StatusBadge status={item.status} />
                           ) : (
@@ -142,7 +142,7 @@ export default function MyAnnotationsPage() {
                               In progress
                             </Badge>
                           )}
-                          {item.has_expert_review && <span>· Reviewer feedback</span>}
+                          {item.has_review_comment && <span>· Reviewer feedback</span>}
                           {item.peer_review_count > 0 && <span>· {item.peer_review_count} peer review(s)</span>}
                         </div>
                       </div>

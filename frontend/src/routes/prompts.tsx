@@ -1,16 +1,20 @@
 import { useMemo, useState } from "react"
-import { useQuery } from "@tanstack/react-query"
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { ArrowRightIcon, EyeIcon, InfoIcon, ListTodoIcon, PencilIcon, SearchIcon } from "lucide-react"
-import { Link } from "react-router"
+import { Link, useNavigate } from "react-router"
+import { toast } from "sonner"
 
-import { EmptyState, ErrorState, LoadingState, PageHeader, StatusBadge } from "@/components/common"
+import { EmptyState, ErrorState, LoadingState, PageHeader, Spinner, StatusBadge } from "@/components/common"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent } from "@/components/ui/card"
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
-import { api } from "@/lib/api"
-import type { QueuePrompt } from "@/lib/types"
+import { api, ApiError, errorMessage } from "@/lib/api"
+import { useConfig, useUser } from "@/lib/session"
+import type { Annotation, QueuePrompt } from "@/lib/types"
 
 type Filter = "todo" | "in_progress" | "done" | "all"
 
@@ -133,12 +137,7 @@ function PromptCard({ prompt }: { prompt: QueuePrompt }) {
         </div>
         <div className="flex shrink-0 gap-2">
           {!mine ? (
-            <Button asChild>
-              <Link to={`/annotate?prompt=${prompt.id}`}>
-                Start
-                <ArrowRightIcon />
-              </Link>
-            </Button>
+            <StartButton promptId={prompt.id} />
           ) : state === "in_progress" ? (
             <Button asChild variant="outline">
               <Link to={`/annotate/${mine.id}`}>
@@ -157,5 +156,80 @@ function PromptCard({ prompt }: { prompt: QueuePrompt }) {
         </div>
       </CardContent>
     </Card>
+  )
+}
+
+/** Creates the annotation (with an output slot per active model) and opens it. */
+function StartButton({ promptId }: { promptId: number }) {
+  const me = useUser()
+  const { data: config } = useConfig()
+  const navigate = useNavigate()
+  const queryClient = useQueryClient()
+  const [askRegion, setAskRegion] = useState(false)
+  const [regionId, setRegionId] = useState("")
+  const needsRegion = me.role === "admin" && me.region_id === null
+
+  const start = useMutation({
+    mutationFn: () =>
+      api
+        .post<{ annotation: Annotation }>("/annotations", {
+          prompt_id: promptId,
+          region_id: needsRegion ? Number(regionId) : undefined,
+        })
+        .then((d) => d.annotation.id),
+    onSuccess: (id) => {
+      queryClient.invalidateQueries({ queryKey: ["prompts"] })
+      queryClient.invalidateQueries({ queryKey: ["my-annotations"] })
+      navigate(`/annotate/${id}`)
+    },
+    onError: (err) => {
+      // Already started (e.g. in another tab): open the existing annotation.
+      if (err instanceof ApiError && typeof err.data.annotation_id === "string") {
+        navigate(`/annotate/${err.data.annotation_id}`)
+        return
+      }
+      toast.error("Couldn't start this prompt", { description: errorMessage(err) })
+    },
+  })
+
+  return (
+    <>
+      <Button disabled={start.isPending} onClick={() => (needsRegion ? setAskRegion(true) : start.mutate())}>
+        {start.isPending ? <Spinner /> : null}
+        Start
+        <ArrowRightIcon />
+      </Button>
+      <Dialog open={askRegion} onOpenChange={setAskRegion}>
+        <DialogContent className="sm:max-w-sm">
+          <DialogHeader>
+            <DialogTitle>Choose a region</DialogTitle>
+            <DialogDescription>Your admin account has no region, so pick the one this annotation is for.</DialogDescription>
+          </DialogHeader>
+          <Select value={regionId} onValueChange={setRegionId}>
+            <SelectTrigger className="w-full" aria-label="Region">
+              <SelectValue placeholder="Region" />
+            </SelectTrigger>
+            <SelectContent>
+              {config?.regions.map((r) => (
+                <SelectItem key={r.id} value={String(r.id)}>
+                  {r.name}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+          <DialogFooter>
+            <Button
+              disabled={!regionId || start.isPending}
+              onClick={() => {
+                setAskRegion(false)
+                start.mutate()
+              }}
+            >
+              Start
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </>
   )
 }

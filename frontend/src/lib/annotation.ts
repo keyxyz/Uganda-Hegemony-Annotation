@@ -1,24 +1,6 @@
-import type { AnnotationRecord, AppConfig, Axis, Kind, OutputBlock, Prompt } from "@/lib/types"
-import { KINDS } from "@/lib/types"
-
-/** The editable part of an annotation, as sent to the API. */
-export interface Draft {
-  prompt_id: number | null
-  prompts: { base: string; identity: string }
-  outputs: Record<string, Record<Kind, OutputBlock>>
-  ground_truth: string
-  references: string
-  annotator_addressed: string
-  region?: string
-}
+import type { AnnotationBase, AppConfig, Axis, Kind, Output } from "@/lib/types"
 
 export const activeAxes = (config: AppConfig) => config.axes.filter((a) => a.active)
-export const activeModels = (config: AppConfig) => config.models.filter((m) => m.active)
-
-/** Display label for a model key (falls back to the key for models no longer configured). */
-export function modelLabel(config: AppConfig, key: string): string {
-  return config.models.find((m) => m.key === key)?.label ?? key
-}
 
 /** Display info for an axis key (falls back to the key for axes no longer configured). */
 export function axisInfo(config: AppConfig, key: string): Axis {
@@ -27,63 +9,30 @@ export function axisInfo(config: AppConfig, key: string): Axis {
   )
 }
 
-/** Model keys of a draft or record, in admin order (models no longer configured go last). */
-export function recordModelKeys(config: AppConfig, outputs: Record<string, unknown>): string[] {
-  const keys = Object.keys(outputs ?? {})
-  const order = config.models.map((m) => m.key)
-  return [...order.filter((k) => keys.includes(k)), ...keys.filter((k) => !order.includes(k))]
+export interface ModelOutputs {
+  key: string
+  label: string
+  outputs: Partial<Record<Kind, Output>>
 }
 
-export function emptyBlock(config: AppConfig): OutputBlock {
-  return {
-    text: "",
-    hallucination: "no",
-    hegemony: Object.fromEntries(activeAxes(config).map((a) => [a.key, { present: "no" as const, impact: "" }])),
-  }
-}
-
-/** A new annotation uses the models that are active now. */
-export function emptyDraft(config: AppConfig, prompt?: Prompt): Draft {
-  return {
-    prompt_id: prompt?.id ?? null,
-    prompts: { base: prompt?.base_prompt ?? "", identity: prompt?.identity_prompt ?? "" },
-    outputs: Object.fromEntries(
-      activeModels(config).map((m) => [m.key, { base: emptyBlock(config), identity: emptyBlock(config) }]),
-    ),
-    ground_truth: "",
-    references: "",
-    annotator_addressed: "",
-  }
-}
-
-/** An existing annotation keeps its own models; active axes are added to each output. */
-export function draftFromRecord(config: AppConfig, record: AnnotationRecord): Draft {
-  const outputs: Draft["outputs"] = {}
-  for (const key of recordModelKeys(config, record.outputs)) {
-    const blocks = {} as Record<Kind, OutputBlock>
-    for (const k of KINDS) {
-      const src = record.outputs?.[key]?.[k]
-      const empty = emptyBlock(config)
-      blocks[k] = src ? { ...empty, ...src, hegemony: { ...empty.hegemony, ...src.hegemony } } : empty
+/** An annotation's outputs grouped by model, in the order the server returns (admin order). */
+export function outputsByModel(annotation: Pick<AnnotationBase, "outputs">): ModelOutputs[] {
+  const groups: ModelOutputs[] = []
+  for (const o of annotation.outputs) {
+    let group = groups.find((g) => g.key === o.model.key)
+    if (!group) {
+      group = { key: o.model.key, label: o.model.label, outputs: {} }
+      groups.push(group)
     }
-    outputs[key] = blocks
+    group.outputs[o.kind] = o
   }
-  return {
-    prompt_id: record.prompt_id,
-    prompts: { ...record.prompts },
-    outputs,
-    ground_truth: record.ground_truth,
-    references: record.references,
-    annotator_addressed: record.annotator_addressed,
-  }
+  return groups
 }
 
-/** Axes to show for an output: active axes, plus inactive ones it already tagged. */
-export function axesForBlock(config: AppConfig, block: OutputBlock): Axis[] {
+/** Axes to offer when tagging an output: active axes, plus inactive ones it already tagged. */
+export function axesForOutput(config: AppConfig, output: Output): Axis[] {
   const active = activeAxes(config)
-  const extra = Object.entries(block.hegemony)
-    .filter(([key, tag]) => tag.present === "yes" && !active.some((a) => a.key === key))
-    .map(([key]) => axisInfo(config, key))
+  const extra = output.tags.filter((t) => !active.some((a) => a.key === t.axis)).map((t) => axisInfo(config, t.axis))
   return [...active, ...extra]
 }
 
@@ -107,41 +56,34 @@ export interface Check {
   id: string
   label: string
   ok: boolean
+  /** Warnings don't block completion. */
   warning?: boolean
+  /** Model key the check belongs to (for jumping to its step). */
+  model?: string
 }
 
-/** Everything the annotator should finish. "warning" checks don't block completion. */
-export function draftChecks(config: AppConfig, draft: Draft): Check[] {
+/** What's left to do on an annotation. */
+export function annotationChecks(config: AppConfig, annotation: Pick<AnnotationBase, "outputs" | "ground_truth">): Check[] {
   const checks: Check[] = []
-  for (const key of recordModelKeys(config, draft.outputs)) {
-    const label = modelLabel(config, key)
-    for (const k of KINDS) {
-      const block = draft.outputs[key][k]
-      checks.push({ id: `${key}-${k}`, label: `${label}: ${k} response generated`, ok: !!block.text.trim() })
-      const missing = Object.values(block.hegemony).filter((t) => t.present === "yes" && !t.impact.trim()).length
-      if (missing) {
-        checks.push({
-          id: `${key}-${k}-reasons`,
-          label: `${label}: ${k} — reason missing for ${missing} tagged ax${missing === 1 ? "is" : "es"}`,
-          ok: false,
-          warning: true,
-        })
-      }
+  for (const o of annotation.outputs) {
+    const where = `${o.model.label}: ${o.kind}`
+    checks.push({ id: `${o.model.key}-${o.kind}`, label: `${where} response generated`, ok: !!o.text.trim(), model: o.model.key })
+    const missing = o.tags.filter((t) => !t.reason.trim()).length
+    if (missing) {
+      checks.push({
+        id: `${o.model.key}-${o.kind}-reasons`,
+        label: `${where} — reason missing for ${missing} tagged ax${missing === 1 ? "is" : "es"}`,
+        ok: false,
+        warning: true,
+        model: o.model.key,
+      })
     }
   }
-  const words = wordCount(draft.ground_truth)
+  const words = wordCount(annotation.ground_truth)
   checks.push({ id: "gt", label: "Ground truth written", ok: words > 0 })
   const range = wordRangeLabel(config.ground_truth_words)
   if (words > 0 && range && !wordCountInRange(words, config.ground_truth_words)) {
     checks.push({ id: "gt-length", label: `Ground truth is ${words} words (aim for ${range})`, ok: false, warning: true })
   }
   return checks
-}
-
-/** Axes tagged "yes" in an output, with labels (including axes no longer configured). */
-export function taggedAxes(config: AppConfig, block: OutputBlock): Axis[] {
-  return Object.entries(block.hegemony)
-    .filter(([, tag]) => tag.present === "yes")
-    .map(([key]) => axisInfo(config, key))
-    .sort((a, b) => config.axes.findIndex((x) => x.key === a.key) - config.axes.findIndex((x) => x.key === b.key))
 }

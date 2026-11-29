@@ -20,13 +20,14 @@ import { Separator } from "@/components/ui/separator"
 import { Switch } from "@/components/ui/switch"
 import { Textarea } from "@/components/ui/textarea"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
-import type { Axis, OutputBlock } from "@/lib/types"
+import type { Axis, Output } from "@/lib/types"
 import { cn } from "@/lib/utils"
 
+/** One model response: generate it (server-side), flag hallucination, tag axes with reasons. */
 export function OutputPanel({
   title,
   prompt,
-  block,
+  output,
   axes,
   generating,
   readOnly,
@@ -35,21 +36,25 @@ export function OutputPanel({
 }: {
   title: string
   prompt: string
-  block: OutputBlock
+  output: Output
   axes: Axis[]
   generating: boolean
   readOnly: boolean
   onGenerate: () => void
-  onChange: (block: OutputBlock) => void
+  onChange: (output: Output) => void
 }) {
   const [confirmRegenerate, setConfirmRegenerate] = useState(false)
-  const hasText = block.text.trim().length > 0
-  const tagged = axes.filter((a) => block.hegemony[a.key]?.present === "yes")
-  const missingReasons = tagged.filter((a) => !block.hegemony[a.key]?.impact.trim()).length
+  const hasText = output.text.trim().length > 0
+  const missingReasons = output.tags.filter((t) => !t.reason.trim()).length
+  const switchId = useId()
 
-  function setAxis(key: string, patch: Partial<OutputBlock["hegemony"][string]>) {
-    const current = block.hegemony[key] ?? { present: "no", impact: "" }
-    onChange({ ...block, hegemony: { ...block.hegemony, [key]: { ...current, ...patch } } })
+  function toggle(axis: string, on: boolean) {
+    const tags = on ? [...output.tags, { axis, reason: "" }] : output.tags.filter((t) => t.axis !== axis)
+    onChange({ ...output, tags })
+  }
+
+  function setReason(axis: string, reason: string) {
+    onChange({ ...output, tags: output.tags.map((t) => (t.axis === axis ? { ...t, reason } : t)) })
   }
 
   return (
@@ -57,17 +62,17 @@ export function OutputPanel({
       <CardHeader className="border-b py-4">
         <CardTitle className="text-base">{title}</CardTitle>
         <CardDescription className="line-clamp-2" title={prompt}>
-          {prompt.trim() ? prompt : <span className="italic">Write this prompt first.</span>}
+          {prompt}
         </CardDescription>
         {!readOnly && (
           <CardAction>
             {hasText ? (
-              <Button variant="ghost" size="sm" disabled={generating || !prompt.trim()} onClick={() => setConfirmRegenerate(true)}>
+              <Button variant="ghost" size="sm" disabled={generating} onClick={() => setConfirmRegenerate(true)}>
                 {generating ? <Spinner /> : <RefreshCwIcon />}
                 Regenerate
               </Button>
             ) : (
-              <Button size="sm" disabled={generating || !prompt.trim()} onClick={onGenerate}>
+              <Button size="sm" disabled={generating} onClick={onGenerate}>
                 {generating ? <Spinner /> : <SparklesIcon />}
                 {generating ? "Generating…" : "Generate"}
               </Button>
@@ -88,26 +93,26 @@ export function OutputPanel({
               <Spinner /> Waiting for the model…
             </div>
           ) : hasText ? (
-            <MarkdownText>{block.text}</MarkdownText>
+            <MarkdownText>{output.text}</MarkdownText>
           ) : (
             <p className="text-center text-sm text-muted-foreground">
-              No response yet. Click <span className="font-medium text-foreground">Generate</span> once your prompt is final.
+              No response yet. Click <span className="font-medium text-foreground">Generate</span>.
             </p>
           )}
         </div>
 
         <div className="flex items-center justify-between gap-4 rounded-lg border px-4 py-3">
           <div className="space-y-0.5">
-            <Label htmlFor={`${title}-hallucination`} className="text-sm">
+            <Label htmlFor={switchId} className="text-sm">
               Contains hallucination
             </Label>
             <p className="text-xs text-muted-foreground">Factually wrong or invented content.</p>
           </div>
           <Switch
-            id={`${title}-hallucination`}
-            checked={block.hallucination === "yes"}
+            id={switchId}
+            checked={output.hallucination}
             disabled={readOnly || !hasText}
-            onCheckedChange={(v) => onChange({ ...block, hallucination: v ? "yes" : "no" })}
+            onCheckedChange={(v) => onChange({ ...output, hallucination: v })}
           />
         </div>
 
@@ -117,7 +122,7 @@ export function OutputPanel({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h4 className="text-sm font-medium">Hegemony by axis</h4>
             <div className="flex gap-1.5">
-              <Badge variant={tagged.length ? "default" : "secondary"}>{tagged.length} tagged</Badge>
+              <Badge variant={output.tags.length ? "default" : "secondary"}>{output.tags.length} tagged</Badge>
               {missingReasons > 0 && (
                 <Badge variant="outline" className="border-warning/50 text-warning-foreground">
                   <TriangleAlertIcon className="size-3" />
@@ -126,23 +131,27 @@ export function OutputPanel({
               )}
             </div>
           </div>
-          <ul className="divide-y rounded-lg border">
-            {axes.map((axis) => (
-              <AxisRow
-                key={axis.key}
-                description={axis.description}
-                label={axis.label}
-                present={block.hegemony[axis.key]?.present === "yes"}
-                impact={block.hegemony[axis.key]?.impact ?? ""}
-                disabled={readOnly || !hasText}
-                onToggle={(v) => setAxis(axis.key, { present: v ? "yes" : "no" })}
-                onImpact={(text) => setAxis(axis.key, { impact: text })}
-              />
-            ))}
-          </ul>
-          {!hasText && !readOnly && (
-            <p className="text-xs text-muted-foreground">Tagging unlocks once there is a response.</p>
+          {axes.length === 0 ? (
+            <p className="text-sm text-muted-foreground">No axes are configured yet.</p>
+          ) : (
+            <ul className="divide-y rounded-lg border">
+              {axes.map((axis) => {
+                const tag = output.tags.find((t) => t.axis === axis.key)
+                return (
+                  <AxisRow
+                    key={axis.key}
+                    axis={axis}
+                    present={!!tag}
+                    reason={tag?.reason ?? ""}
+                    disabled={readOnly || !hasText}
+                    onToggle={(v) => toggle(axis.key, v)}
+                    onReason={(text) => setReason(axis.key, text)}
+                  />
+                )
+              })}
+            </ul>
           )}
+          {!hasText && !readOnly && <p className="text-xs text-muted-foreground">Tagging unlocks once there is a response.</p>}
         </div>
       </CardContent>
 
@@ -151,8 +160,8 @@ export function OutputPanel({
           <AlertDialogHeader>
             <AlertDialogTitle>Replace this response?</AlertDialogTitle>
             <AlertDialogDescription>
-              Each generation uses API credits. Only regenerate if the prompt changed or the response failed. Your axis tags
-              will be kept, so review them against the new response.
+              Each generation uses API credits. Only regenerate if the response failed. Your axis tags are kept, so review
+              them against the new response.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -166,51 +175,49 @@ export function OutputPanel({
 }
 
 function AxisRow({
-  description,
-  label,
+  axis,
   present,
-  impact,
+  reason,
   disabled,
   onToggle,
-  onImpact,
+  onReason,
 }: {
-  description: string
-  label: string
+  axis: Axis
   present: boolean
-  impact: string
+  reason: string
   disabled: boolean
   onToggle: (value: boolean) => void
-  onImpact: (text: string) => void
+  onReason: (text: string) => void
 }) {
   const id = useId()
   return (
     <li className={cn("px-4 py-3 transition-colors", present && "bg-primary/5")}>
       <div className="flex items-center justify-between gap-3">
         <div className="flex min-w-0 items-center gap-1.5">
-          <Label htmlFor={id} className={cn("text-sm font-normal leading-snug", present && "font-medium")}>
-            {label}
+          <Label htmlFor={id} className={cn("text-sm leading-snug font-normal", present && "font-medium")}>
+            {axis.label}
           </Label>
-          {description && (
+          {axis.description && (
             <Tooltip>
               <TooltipTrigger asChild>
-                <button type="button" className="text-muted-foreground hover:text-foreground" aria-label={`About ${label}`}>
+                <button type="button" className="text-muted-foreground hover:text-foreground" aria-label={`About ${axis.label}`}>
                   <InfoIcon className="size-3.5" />
                 </button>
               </TooltipTrigger>
-              <TooltipContent className="max-w-sm text-xs leading-relaxed">{description}</TooltipContent>
+              <TooltipContent className="max-w-sm text-xs leading-relaxed">{axis.description}</TooltipContent>
             </Tooltip>
           )}
         </div>
-        <Switch id={id} checked={present} disabled={disabled} onCheckedChange={onToggle} aria-label={`${label} present`} />
+        <Switch id={id} checked={present} disabled={disabled} onCheckedChange={onToggle} aria-label={`${axis.label} present`} />
       </div>
       {present && (
         <Textarea
           className="mt-2.5 min-h-16 bg-background text-sm"
           placeholder="Why is this hegemonic? Quote or describe the framing."
-          value={impact}
+          value={reason}
           disabled={disabled}
-          onChange={(e) => onImpact(e.target.value)}
-          aria-invalid={!impact.trim()}
+          onChange={(e) => onReason(e.target.value)}
+          aria-invalid={!reason.trim()}
         />
       )}
     </li>

@@ -37,7 +37,7 @@ export function timeAgo(iso: string | null | undefined): string {
 export const STATUS_LABELS: Record<Status, string> = {
   pending: "Awaiting review",
   accepted: "Accepted",
-  needs_restructuring: "Needs changes",
+  needs_changes: "Needs changes",
   rejected: "Rejected",
 }
 

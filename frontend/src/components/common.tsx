@@ -13,14 +13,14 @@ import { cn } from "@/lib/utils"
 const STATUS_STYLES: Record<Status, string> = {
   pending: "border-border bg-muted text-muted-foreground",
   accepted: "border-success/30 bg-success/10 text-success-foreground",
-  needs_restructuring: "border-warning/40 bg-warning/15 text-warning-foreground",
+  needs_changes: "border-warning/40 bg-warning/15 text-warning-foreground",
   rejected: "border-destructive/30 bg-destructive/10 text-destructive",
 }
 
 const STATUS_ICONS: Record<Status, typeof CheckCircle2Icon> = {
   pending: CircleDashedIcon,
   accepted: CheckCircle2Icon,
-  needs_restructuring: PencilLineIcon,
+  needs_changes: PencilLineIcon,
   rejected: XCircleIcon,
 }
 

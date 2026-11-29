@@ -7,17 +7,15 @@ import { EmptyState, ErrorState, LoadingState, PageHeader, RegionBadge } from "@
 import { Button } from "@/components/ui/button"
 import { api } from "@/lib/api"
 import { useConfig } from "@/lib/session"
-import type { AnnotationRecord } from "@/lib/types"
+import type { AnnotationBase } from "@/lib/types"
 import { cn } from "@/lib/utils"
-
-type Example = Pick<AnnotationRecord, "id" | "region" | "prompts" | "outputs" | "ground_truth" | "references">
 
 export default function ExamplesPage() {
   const { data: config } = useConfig()
   const [index, setIndex] = useState(0)
   const q = useQuery({
     queryKey: ["examples"],
-    queryFn: () => api.get<{ items: Example[] }>("/examples").then((d) => d.items),
+    queryFn: () => api.get<{ items: AnnotationBase[] }>("/examples").then((d) => d.items),
   })
 
   const items = q.data ?? []
@@ -47,15 +45,15 @@ export default function ExamplesPage() {
                 className={cn("max-w-64 justify-start")}
               >
                 <span className="truncate">
-                  {i + 1}. {ex.prompts.base}
+                  {i + 1}. {ex.prompt.base}
                 </span>
               </Button>
             ))}
           </div>
           <div className="flex items-center gap-2">
-            <RegionBadge region={current.region} />
+            <RegionBadge region={current.region.name} />
           </div>
-          <AnnotationDetail config={config} record={current} />
+          <AnnotationDetail config={config} annotation={current} />
         </div>
       )}
     </>

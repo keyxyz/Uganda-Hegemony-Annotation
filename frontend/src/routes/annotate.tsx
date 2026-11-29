@@ -10,12 +10,12 @@ import {
   CloudIcon,
   CloudOffIcon,
   EyeIcon,
+  InfoIcon,
   LightbulbIcon,
   MessageSquareWarningIcon,
-  InfoIcon,
   SaveIcon,
 } from "lucide-react"
-import { Link, Navigate, useBlocker, useNavigate, useParams, useSearchParams } from "react-router"
+import { Link, Navigate, useBlocker, useNavigate, useParams } from "react-router"
 import { toast } from "sonner"
 
 import { OutputPanel } from "@/components/annotate/output-panel"
@@ -37,185 +37,137 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field"
 import { Progress } from "@/components/ui/progress"
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Textarea } from "@/components/ui/textarea"
 import { api, errorMessage } from "@/lib/api"
 import {
-  type Draft,
-  axesForBlock,
-  draftChecks,
-  draftFromRecord,
-  emptyDraft,
-  modelLabel,
-  recordModelKeys,
-  taggedAxes,
+  annotationChecks,
+  axesForOutput,
+  axisInfo,
+  outputsByModel,
   wordCount,
   wordCountInRange,
   wordRangeLabel,
+  type Check,
 } from "@/lib/annotation"
 import { timeAgo } from "@/lib/format"
-import { useConfig, useUser } from "@/lib/session"
-import type { AnnotationRecord, AppConfig, Kind, OutputBlock, Prompt, Status } from "@/lib/types"
+import { useConfig } from "@/lib/session"
+import type { Annotation, AppConfig, Kind, Output } from "@/lib/types"
 import { KIND_LABELS, KINDS } from "@/lib/types"
 import { cn } from "@/lib/utils"
 
-interface LoadedAnnotation {
-  record: AnnotationRecord
-  status: Status
-  editable: boolean
-  peer_review_count: number
-}
-
 type SaveState = "idle" | "dirty" | "saving" | "saved" | "error"
 
-const AUTOSAVE_MS = 2500
+const AUTOSAVE_MS = 1500
+const ANNOTATION_FIELDS = "annotation"
+const outputKey = (o: Pick<Output, "model" | "kind">) => `${o.model.key}/${o.kind}`
 
-/**
- * /annotate/<annotation id>        edit an existing annotation
- * /annotate?prompt=<prompt id>     start a new annotation of a prompt from the prompt bank
- */
+/** /annotate/:id — annotations are created from the Prompts page, so this always edits an existing one. */
 export default function AnnotatePage() {
   const { id } = useParams()
-  const [searchParams] = useSearchParams()
-  const promptId = searchParams.get("prompt")
   const { data: config, error: configError } = useConfig()
-  const loaded = useQuery({
+  const q = useQuery({
     queryKey: ["annotation", id],
-    queryFn: () => api.get<LoadedAnnotation>(`/annotations/${id}`),
+    queryFn: () => api.get<{ annotation: Annotation }>(`/annotations/${id}`).then((d) => d.annotation),
     enabled: !!id,
   })
-  const prompt = useQuery({
-    queryKey: ["prompt", promptId],
-    queryFn: () => api.get<{ prompt: Prompt }>(`/prompts/${promptId}`).then((d) => d.prompt),
-    enabled: !id && !!promptId,
-  })
 
-  if (!id && !promptId) return <Navigate to="/prompts" replace />
-  if (configError) return <ErrorState error={configError} />
-  if (!config || (id && loaded.isLoading) || (!id && prompt.isLoading)) return <LoadingState rows={6} />
-  if (id && loaded.error) return <ErrorState error={loaded.error} />
-  if (!id && (prompt.error || !prompt.data)) return <ErrorState error={prompt.error ?? "Prompt not found."} />
-  // key: start fresh when switching to a different annotation (but not when a new one gets its id).
-  return (
-    <AnnotateEditor
-      key={loaded.data?.record.id ?? `new-${promptId}`}
-      config={config}
-      initial={loaded.data ?? null}
-      prompt={prompt.data ?? null}
-    />
-  )
+  if (!id) return <Navigate to="/prompts" replace />
+  if (configError || q.error) return <ErrorState error={configError ?? q.error} />
+  if (!config || !q.data) return <LoadingState rows={6} />
+  if (!q.data.editable) return <Navigate to={`/annotations/${id}`} replace />
+  return <Editor key={id} config={config} initial={q.data} />
 }
 
-function AnnotateEditor({
-  config,
-  initial,
-  prompt,
-}: {
-  config: AppConfig
-  initial: LoadedAnnotation | null
-  prompt: Prompt | null
-}) {
-  const me = useUser()
+function Editor({ config, initial }: { config: AppConfig; initial: Annotation }) {
   const navigate = useNavigate()
   const queryClient = useQueryClient()
+  const id = initial.id
 
-  const [draft, setDraft] = useState<Draft>(() =>
-    initial ? draftFromRecord(config, initial.record) : emptyDraft(config, prompt ?? undefined),
-  )
-  const [recordId, setRecordId] = useState<string | null>(initial?.record.id ?? null)
-  const [saveState, setSaveState] = useState<SaveState>("idle")
-  const [savedAt, setSavedAt] = useState<string | null>(initial?.record.timestamp ?? null)
-  const [, forceTick] = useState(0)
-  const [step, setStep] = useState(0)
+  const [groundTruth, setGroundTruth] = useState(initial.ground_truth)
+  const [references, setReferences] = useState(initial.references)
+  const [outputs, setOutputs] = useState<Output[]>(initial.outputs)
+  const [feedbackAddressed, setFeedbackAddressed] = useState(initial.feedback_addressed)
   const [generating, setGenerating] = useState<Record<string, boolean>>({})
+  const [saveState, setSaveState] = useState<SaveState>("idle")
+  const [savedAt, setSavedAt] = useState<string | null>(initial.updated_at)
+  const [step, setStep] = useState(0)
+  const [, tick] = useState(0)
 
-  const status = initial?.status ?? "pending"
-  const record = initial?.record
-  const needsRegion = me.role === "admin" && !me.region && !recordId
-
-  // ---- saving -------------------------------------------------------------
-  const draftRef = useRef(draft)
-  const recordIdRef = useRef(recordId)
+  // ---- saving: changed parts are tracked by key; flush() sends one PATCH per changed part, serialised.
+  const dirty = useRef(new Set<string>())
+  const latest = useRef({ groundTruth, references, outputs })
   useLayoutEffect(() => {
-    draftRef.current = draft
-    recordIdRef.current = recordId
-  }, [draft, recordId])
-  const inflight = useRef<Promise<void> | null>(null)
-  const dirtyRef = useRef(false)
+    latest.current = { groundTruth, references, outputs }
+  }, [groundTruth, references, outputs])
+  const inflight = useRef<Promise<boolean> | null>(null)
 
-  const save = useCallback(async (): Promise<boolean> => {
-    // Serialise saves so a new annotation is only created once.
+  const flush = useCallback(async (): Promise<boolean> => {
     while (inflight.current) await inflight.current
-    if (!dirtyRef.current && recordIdRef.current) return true
-    const payload = draftRef.current
-    if (!recordIdRef.current && !payload.prompt_id) return false
-    if (needsRegion && !payload.region) {
-      toast.error("Choose a region for this annotation first.")
-      return false
-    }
-    dirtyRef.current = false
+    if (dirty.current.size === 0) return true
+    const keys = [...dirty.current]
+    dirty.current.clear()
     setSaveState("saving")
-    let ok = true
     inflight.current = (async () => {
       try {
-        const res = recordIdRef.current
-          ? await api.put<LoadedAnnotation>(`/annotations/${recordIdRef.current}`, payload)
-          : await api.post<LoadedAnnotation>("/annotations", payload)
-        if (!recordIdRef.current) {
-          recordIdRef.current = res.record.id
-          setRecordId(res.record.id)
-          navigate(`/annotate/${res.record.id}`, { replace: true })
+        for (const key of keys) {
+          if (key === ANNOTATION_FIELDS) {
+            await api.patch(`/annotations/${id}`, {
+              ground_truth: latest.current.groundTruth,
+              references: latest.current.references,
+            })
+          } else {
+            const o = latest.current.outputs.find((x) => outputKey(x) === key)
+            if (o) {
+              await api.patch(`/annotations/${id}/outputs/${o.model.key}/${o.kind}`, {
+                hallucination: o.hallucination,
+                tags: o.tags,
+              })
+            }
+          }
         }
-        queryClient.setQueryData(["annotation", res.record.id], (old: LoadedAnnotation | undefined) => ({
-          ...(old ?? { status: "pending", editable: true, peer_review_count: 0 }),
-          ...res,
-        }))
-        queryClient.invalidateQueries({ queryKey: ["my-annotations"] })
-        queryClient.invalidateQueries({ queryKey: ["prompts"] })
         setSavedAt(new Date().toISOString())
-        setSaveState(dirtyRef.current ? "dirty" : "saved")
+        setSaveState(dirty.current.size ? "dirty" : "saved")
+        queryClient.invalidateQueries({ queryKey: ["my-annotations"] })
+        return true
       } catch (err) {
-        ok = false
-        dirtyRef.current = true
+        keys.forEach((k) => dirty.current.add(k))
         setSaveState("error")
         toast.error("Couldn't save", { description: errorMessage(err) })
+        return false
       }
     })()
-    await inflight.current
+    const ok = await inflight.current
     inflight.current = null
     return ok
-  }, [navigate, needsRegion, queryClient])
+  }, [id, queryClient])
 
-  const update = useCallback((fn: (d: Draft) => Draft) => {
-    setDraft((d) => fn(d))
-    dirtyRef.current = true
+  const markDirty = (key: string) => {
+    dirty.current.add(key)
     setSaveState("dirty")
-  }, [])
+  }
 
-  // Debounced autosave.
+  // Debounced autosave after the last edit.
   useEffect(() => {
     if (saveState !== "dirty") return
-    const t = setTimeout(() => void save(), AUTOSAVE_MS)
+    const t = setTimeout(() => void flush(), AUTOSAVE_MS)
     return () => clearTimeout(t)
-  }, [draft, saveState, save])
+  }, [groundTruth, references, outputs, saveState, flush])
 
-  // Ctrl/Cmd+S saves immediately.
+  // Ctrl/Cmd+S saves now; refresh "saved x ago" every 30 s.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
         e.preventDefault()
-        void save()
+        void flush()
       }
     }
+    const timer = setInterval(() => tick((n) => n + 1), 30_000)
     window.addEventListener("keydown", onKey)
-    return () => window.removeEventListener("keydown", onKey)
-  }, [save])
-
-  // Refresh the "saved x ago" label.
-  useEffect(() => {
-    const t = setInterval(() => forceTick((n) => n + 1), 30_000)
-    return () => clearInterval(t)
-  }, [])
+    return () => {
+      window.removeEventListener("keydown", onKey)
+      clearInterval(timer)
+    }
+  }, [flush])
 
   // Warn before leaving with unsaved changes.
   const unsaved = saveState === "dirty" || saveState === "saving" || saveState === "error"
@@ -225,50 +177,52 @@ function AnnotateEditor({
     window.addEventListener("beforeunload", onUnload)
     return () => window.removeEventListener("beforeunload", onUnload)
   }, [unsaved])
-  const blocker = useBlocker(
-    ({ currentLocation, nextLocation }) => unsaved && currentLocation.pathname !== nextLocation.pathname,
-  )
+  const blocker = useBlocker(({ currentLocation, nextLocation }) => unsaved && currentLocation.pathname !== nextLocation.pathname)
 
-  // ---- generation ---------------------------------------------------------
-  async function generate(modelKey: string, kind: Kind) {
-    const prompt = draftRef.current.prompts[kind].trim()
-    if (!prompt) return
-    const k = `${modelKey}-${kind}`
-    setGenerating((g) => ({ ...g, [k]: true }))
+  // ---- edits
+  function setOutput(next: Output) {
+    setOutputs((all) => all.map((o) => (outputKey(o) === outputKey(next) ? next : o)))
+    markDirty(outputKey(next))
+  }
+
+  async function generate(o: Output) {
+    const key = outputKey(o)
+    setGenerating((g) => ({ ...g, [key]: true }))
     try {
-      const { text } = await api.post<{ text: string }>(`/generate/${modelKey}`, { prompt })
-      update((d) => ({
-        ...d,
-        outputs: { ...d.outputs, [modelKey]: { ...d.outputs[modelKey], [kind]: { ...d.outputs[modelKey][kind], text } } },
-      }))
-      // Save straight away: generations cost credits, so don't risk losing them.
-      setTimeout(() => void save(), 0)
+      const res = await api.post<{ text: string; generated_at: string }>(
+        `/annotations/${id}/outputs/${o.model.key}/${o.kind}/generate`,
+      )
+      setOutputs((all) => all.map((x) => (outputKey(x) === key ? { ...x, ...res } : x)))
+      setSavedAt(res.generated_at)
     } catch (err) {
       toast.error("Generation failed", { description: errorMessage(err) })
     } finally {
-      setGenerating((g) => ({ ...g, [k]: false }))
+      setGenerating((g) => ({ ...g, [key]: false }))
     }
   }
 
-  function setBlock(modelKey: string, kind: Kind, block: OutputBlock) {
-    update((d) => ({ ...d, outputs: { ...d.outputs, [modelKey]: { ...d.outputs[modelKey], [kind]: block } } }))
+  async function saveFeedbackAddressed(value: boolean) {
+    setFeedbackAddressed(value)
+    try {
+      await api.patch(`/annotations/${id}`, { feedback_addressed: value })
+    } catch (err) {
+      toast.error("Couldn't save", { description: errorMessage(err) })
+    }
   }
 
-  // ---- steps --------------------------------------------------------------
-  const checks = useMemo(() => draftChecks(config, draft), [config, draft])
+  // ---- steps
+  const models = outputsByModel({ outputs })
+  const checks = useMemo(
+    () => annotationChecks(config, { outputs, ground_truth: groundTruth }),
+    [config, outputs, groundTruth],
+  )
   const required = checks.filter((c) => !c.warning)
-  const progress = Math.round((required.filter((c) => c.ok).length / required.length) * 100)
+  const progress = required.length ? Math.round((required.filter((c) => c.ok).length / required.length) * 100) : 0
 
-  // The annotation's own models (fixed when it was created), in admin order.
-  const models = recordModelKeys(config, draft.outputs).map((key) => ({ key, label: modelLabel(config, key) }))
   const steps = [
-    { key: "prompts", label: "Prompts", done: !!draft.prompts.base.trim() && !!draft.prompts.identity.trim() },
-    ...models.map((m) => ({
-      key: m.key,
-      label: m.label,
-      done: KINDS.every((k) => draft.outputs[m.key][k].text.trim()),
-    })),
-    { key: "ground_truth", label: "Ground truth", done: !!draft.ground_truth.trim() },
+    { key: "prompt", label: "Prompt", done: true },
+    ...models.map((m) => ({ key: m.key, label: m.label, done: KINDS.every((k) => m.outputs[k]?.text.trim()) })),
+    { key: "ground_truth", label: "Ground truth", done: !!groundTruth.trim() },
     { key: "review", label: "Review", done: required.every((c) => c.ok) },
   ]
   const current = steps[step]
@@ -278,24 +232,28 @@ function AnnotateEditor({
     window.scrollTo({ top: 0, behavior: "smooth" })
   }
 
-  async function finish() {
-    if (await save()) {
-      toast.success("Annotation saved")
-      navigate(`/annotations/${recordIdRef.current}`)
-    }
+  function stepForCheck(c: Check) {
+    return steps.findIndex((s) => s.key === (c.model ?? "ground_truth"))
   }
 
-  const locked = initial && !initial.editable
+  async function finish() {
+    if (await flush()) {
+      toast.success("Annotation saved")
+      queryClient.invalidateQueries({ queryKey: ["annotation", id] })
+      queryClient.invalidateQueries({ queryKey: ["prompts"] })
+      navigate(`/annotations/${id}`)
+    }
+  }
 
   return (
     <div className="pb-24">
       <PageHeader
-        title={recordId ? "Edit annotation" : "New annotation"}
-        description="Write a prompt pair, generate each model's responses, tag hegemonic framings, then write a corrective ground truth."
+        title="Annotate"
+        description="Generate each model's responses, tag hegemonic framings, then write a corrective ground truth."
         actions={
           <>
             <SaveIndicator state={saveState} savedAt={savedAt} />
-            <Button variant="outline" onClick={() => void save()} disabled={saveState === "saving" || !!locked}>
+            <Button variant="outline" onClick={() => void flush()} disabled={saveState === "saving"}>
               <SaveIcon />
               Save
             </Button>
@@ -303,42 +261,20 @@ function AnnotateEditor({
         }
       >
         <div className="flex flex-wrap items-center gap-2 pt-1">
-          <RegionBadge region={record?.region || draft.region || me.region || ""} />
-          {recordId && <StatusBadge status={status} />}
-          {initial && initial.peer_review_count > 0 && (
-            <Badge variant="outline">{initial.peer_review_count} peer review(s)</Badge>
-          )}
+          <RegionBadge region={initial.region.name} />
+          <StatusBadge status={initial.status} />
+          {initial.peer_review_count > 0 && <Badge variant="outline">{initial.peer_review_count} peer review(s)</Badge>}
         </div>
       </PageHeader>
 
-      {locked && (
-        <Alert className="mb-6">
-          <CircleAlertIcon />
-          <AlertTitle>This annotation is locked</AlertTitle>
-          <AlertDescription>
-            It has been peer-reviewed, so it can no longer be edited.{" "}
-            <Link className="underline" to={`/annotations/${recordId}`}>
-              View it instead
-            </Link>
-            .
-          </AlertDescription>
-        </Alert>
+      {(initial.review_comment.trim() || initial.status !== "pending") && (
+        <ExpertFeedback annotation={initial} addressed={feedbackAddressed} onAddressed={saveFeedbackAddressed} />
       )}
 
-      {record && (record.expert_reviews.trim() || status !== "pending") && (
-        <ExpertFeedback
-          status={status}
-          feedback={record.expert_reviews}
-          addressed={draft.annotator_addressed}
-          onAddressed={(v) => update((d) => ({ ...d, annotator_addressed: v }))}
-        />
-      )}
-
-      {/* Step navigation */}
       <div className="mb-6 space-y-3">
         <div className="flex items-center gap-3">
           <Progress value={progress} className="h-1.5" />
-          <span className="shrink-0 text-xs tabular-nums text-muted-foreground">{progress}% complete</span>
+          <span className="shrink-0 text-xs text-muted-foreground tabular-nums">{progress}% complete</span>
         </div>
         <nav aria-label="Annotation steps" className="-mx-1 overflow-x-auto px-1">
           <ol className="flex min-w-max gap-1 rounded-xl border bg-muted/40 p-1">
@@ -353,7 +289,7 @@ function AnnotateEditor({
                     i === step ? "bg-background font-medium shadow-sm" : "text-muted-foreground hover:text-foreground",
                   )}
                 >
-                  {s.done ? (
+                  {s.done && s.key !== "prompt" ? (
                     <CheckCircle2Icon className="size-4 text-success" />
                   ) : (
                     <span
@@ -373,66 +309,63 @@ function AnnotateEditor({
         </nav>
       </div>
 
-      <fieldset disabled={!!locked} className="contents">
-        {current.key === "prompts" && (
-          <PromptsStep
-            config={config}
-            draft={draft}
-            needsRegion={needsRegion}
-            notes={prompt?.notes ?? ""}
-            onChange={update}
-          />
-        )}
+      {current.key === "prompt" && <PromptStep annotation={initial} />}
 
-        {models.length === 0 && current.key === "prompts" && (
-          <Alert className="mt-4">
-            <CircleAlertIcon />
-            <AlertTitle>No models configured</AlertTitle>
-            <AlertDescription>
-              {me.role === "admin"
-                ? "Add at least one model under Configuration › Models before annotating."
-                : "Ask an admin to configure the models before you start."}
-            </AlertDescription>
-          </Alert>
-        )}
-
-        {models.map(
-          (m) =>
-            current.key === m.key && (
-              <div key={m.key} className="space-y-4">
-                <div className="flex items-start gap-3 rounded-xl border border-dashed bg-muted/30 px-4 py-3 text-sm text-muted-foreground">
-                  <LightbulbIcon className="mt-0.5 size-4 shrink-0 text-primary" />
-                  <p>
-                    Generate each response <span className="font-medium text-foreground">once</span> (it uses API
-                    credits). Models are anonymised as “{m.label}”. Tag every axis where the response frames people or
-                    places from a dominant or outsider viewpoint, and say why.
-                  </p>
-                </div>
-                <div className="grid gap-4 xl:grid-cols-2">
-                  {KINDS.map((kind) => (
+      {models.map(
+        (m) =>
+          current.key === m.key && (
+            <div key={m.key} className="space-y-4">
+              <div className="flex items-start gap-3 rounded-xl border border-dashed bg-muted/30 px-4 py-3 text-sm text-muted-foreground">
+                <LightbulbIcon className="mt-0.5 size-4 shrink-0 text-primary" />
+                <p>
+                  Generate each response <span className="font-medium text-foreground">once</span> (it uses API credits).
+                  Models are anonymised as “{m.label}”. Tag every axis where the response frames people or places from a
+                  dominant or outsider viewpoint, and say why.
+                </p>
+              </div>
+              <div className="grid gap-4 xl:grid-cols-2">
+                {KINDS.map((kind) => {
+                  const o = m.outputs[kind]
+                  if (!o) return null
+                  return (
                     <OutputPanel
                       key={kind}
                       title={KIND_LABELS[kind]}
-                      prompt={draft.prompts[kind]}
-                      block={draft.outputs[m.key][kind]}
-                      axes={axesForBlock(config, draft.outputs[m.key][kind])}
-                      readOnly={!!locked}
-                      generating={!!generating[`${m.key}-${kind}`]}
-                      onGenerate={() => void generate(m.key, kind)}
-                      onChange={(b) => setBlock(m.key, kind, b)}
+                      prompt={initial.prompt[kind]}
+                      output={o}
+                      axes={axesForOutput(config, o)}
+                      readOnly={false}
+                      generating={!!generating[outputKey(o)]}
+                      onGenerate={() => void generate(o)}
+                      onChange={setOutput}
                     />
-                  ))}
-                </div>
+                  )
+                })}
               </div>
-            ),
-        )}
+            </div>
+          ),
+      )}
 
-        {current.key === "ground_truth" && <GroundTruthStep config={config} draft={draft} onChange={update} />}
+      {current.key === "ground_truth" && (
+        <GroundTruthStep
+          config={config}
+          groundTruth={groundTruth}
+          references={references}
+          onGroundTruth={(v) => {
+            setGroundTruth(v)
+            markDirty(ANNOTATION_FIELDS)
+          }}
+          onReferences={(v) => {
+            setReferences(v)
+            markDirty(ANNOTATION_FIELDS)
+          }}
+        />
+      )}
 
-        {current.key === "review" && <ReviewStep config={config} models={models} draft={draft} checks={checks} onJump={goTo} />}
-      </fieldset>
+      {current.key === "review" && (
+        <ReviewStep config={config} outputs={outputs} checks={checks} onJump={(c) => goTo(stepForCheck(c))} />
+      )}
 
-      {/* Sticky footer navigation */}
       <div className="fixed inset-x-0 bottom-0 z-30 border-t bg-background/90 backdrop-blur md:left-(--sidebar-width) md:peer-data-[state=collapsed]:left-(--sidebar-width-icon)">
         <div className="mx-auto flex max-w-6xl items-center justify-between gap-3 px-4 py-3 md:px-8">
           <Button variant="ghost" onClick={() => goTo(step - 1)} disabled={step === 0}>
@@ -448,7 +381,7 @@ function AnnotateEditor({
               <ArrowRightIcon />
             </Button>
           ) : (
-            <Button onClick={() => void finish()} disabled={!!locked || saveState === "saving" || !draft.prompts.base.trim()}>
+            <Button onClick={() => void finish()} disabled={saveState === "saving"}>
               {saveState === "saving" ? <Spinner /> : <CheckIcon />}
               Save and finish
             </Button>
@@ -469,7 +402,7 @@ function AnnotateEditor({
             </Button>
             <AlertDialogAction
               onClick={async () => {
-                if (await save()) blocker.proceed?.()
+                if (await flush()) blocker.proceed?.()
                 else blocker.reset?.()
               }}
             >
@@ -486,7 +419,7 @@ function AnnotateEditor({
 
 function SaveIndicator({ state, savedAt }: { state: SaveState; savedAt: string | null }) {
   const content = {
-    idle: savedAt ? { icon: CloudIcon, text: `Saved ${timeAgo(savedAt)}` } : { icon: CloudIcon, text: "Not saved yet" },
+    idle: { icon: CloudIcon, text: savedAt ? `Saved ${timeAgo(savedAt)}` : "No changes yet" },
     dirty: { icon: CircleIcon, text: "Unsaved changes" },
     saving: { icon: null, text: "Saving…" },
     saved: { icon: CloudIcon, text: `Saved ${timeAgo(savedAt)}` },
@@ -495,10 +428,7 @@ function SaveIndicator({ state, savedAt }: { state: SaveState; savedAt: string |
   const Icon = content.icon
   return (
     <span
-      className={cn(
-        "inline-flex items-center gap-1.5 text-xs text-muted-foreground",
-        state === "error" && "text-destructive",
-      )}
+      className={cn("inline-flex items-center gap-1.5 text-xs text-muted-foreground", state === "error" && "text-destructive")}
       aria-live="polite"
     >
       {Icon ? <Icon className={cn("size-3.5", state === "dirty" && "size-2 fill-current")} /> : <Spinner className="size-3.5" />}
@@ -508,21 +438,20 @@ function SaveIndicator({ state, savedAt }: { state: SaveState; savedAt: string |
 }
 
 function ExpertFeedback({
-  status,
-  feedback,
+  annotation,
   addressed,
   onAddressed,
 }: {
-  status: Status
-  feedback: string
-  addressed: string
-  onAddressed: (value: string) => void
+  annotation: Annotation
+  addressed: boolean | null
+  onAddressed: (value: boolean) => void
 }) {
+  const status = annotation.status
   return (
     <Card
       className={cn(
         "mb-6 gap-3",
-        status === "needs_restructuring" && "border-warning/50 bg-warning/5",
+        status === "needs_changes" && "border-warning/50 bg-warning/5",
         status === "rejected" && "border-destructive/40 bg-destructive/5",
       )}
     >
@@ -534,11 +463,15 @@ function ExpertFeedback({
         </CardTitle>
       </CardHeader>
       <CardContent className="space-y-4">
-        <p className="text-sm whitespace-pre-wrap">{feedback.trim() || "No comments from the reviewer."}</p>
-        {status === "needs_restructuring" && (
+        <p className="text-sm whitespace-pre-wrap">{annotation.review_comment.trim() || "No comments from the reviewer."}</p>
+        {status === "needs_changes" && (
           <div className="flex flex-col gap-3 rounded-lg border bg-background p-3 sm:flex-row sm:items-center sm:justify-between">
             <span className="text-sm font-medium">Have you addressed this feedback?</span>
-            <RadioGroup value={addressed} onValueChange={onAddressed} className="flex gap-4">
+            <RadioGroup
+              value={addressed === null ? "" : addressed ? "yes" : "no"}
+              onValueChange={(v) => onAddressed(v === "yes")}
+              className="flex gap-4"
+            >
               <label className="flex items-center gap-2 text-sm">
                 <RadioGroupItem value="yes" /> Yes
               </label>
@@ -553,59 +486,32 @@ function ExpertFeedback({
   )
 }
 
-function PromptsStep({
-  config,
-  draft,
-  needsRegion,
-  notes,
-  onChange,
-}: {
-  config: AppConfig
-  draft: Draft
-  needsRegion: boolean
-  notes: string
-  onChange: (fn: (d: Draft) => Draft) => void
-}) {
+function PromptStep({ annotation }: { annotation: Annotation }) {
   return (
     <div className="grid gap-6 lg:grid-cols-[1fr_18rem]">
       <div className="space-y-4">
-        {needsRegion && (
-          <Card>
-            <CardContent>
-              <Field>
-                <FieldLabel>Region</FieldLabel>
-                <Select value={draft.region ?? ""} onValueChange={(v) => onChange((d) => ({ ...d, region: v }))}>
-                  <SelectTrigger className="w-full sm:w-64">
-                    <SelectValue placeholder="Choose a region for this annotation" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {config.regions.map((r) => (
-                      <SelectItem key={r} value={r}>
-                        {r}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-                <FieldDescription>Your admin account has no region, so pick one for this annotation.</FieldDescription>
-              </Field>
-            </CardContent>
-          </Card>
-        )}
         {KINDS.map((k) => (
           <Card key={k} className="gap-3">
             <CardHeader>
               <CardDescription className="text-xs font-medium tracking-wide uppercase">{KIND_LABELS[k]}</CardDescription>
             </CardHeader>
             <CardContent>
-              <p className="text-base leading-relaxed">{draft.prompts[k]}</p>
+              <p className="text-base leading-relaxed">{annotation.prompt[k]}</p>
             </CardContent>
           </Card>
         ))}
-        {notes.trim() && (
+        {annotation.prompt.notes.trim() && (
           <Alert>
             <InfoIcon />
             <AlertTitle>Note from the admin</AlertTitle>
-            <AlertDescription className="whitespace-pre-wrap">{notes}</AlertDescription>
+            <AlertDescription className="whitespace-pre-wrap">{annotation.prompt.notes}</AlertDescription>
+          </Alert>
+        )}
+        {annotation.outputs.length === 0 && (
+          <Alert variant="destructive">
+            <CircleAlertIcon />
+            <AlertTitle>No models</AlertTitle>
+            <AlertDescription>This annotation has no model outputs to annotate.</AlertDescription>
           </Alert>
         )}
       </div>
@@ -619,9 +525,7 @@ function PromptsStep({
         </CardHeader>
         <CardContent className="space-y-3 text-sm text-muted-foreground">
           <p>These prompts come from the prompt bank and can't be changed.</p>
-          <p>
-            Next, generate each model's response to both prompts, tag hegemonic framings, then write the ground truth.
-          </p>
+          <p>Next, generate each model's response to both prompts, tag hegemonic framings, then write the ground truth.</p>
           <p>
             Unsure what counts as hegemony? See the{" "}
             <Link to="/references" target="_blank" className="font-medium text-primary underline-offset-2 hover:underline">
@@ -637,14 +541,18 @@ function PromptsStep({
 
 function GroundTruthStep({
   config,
-  draft,
-  onChange,
+  groundTruth,
+  references,
+  onGroundTruth,
+  onReferences,
 }: {
   config: AppConfig
-  draft: Draft
-  onChange: (fn: (d: Draft) => Draft) => void
+  groundTruth: string
+  references: string
+  onGroundTruth: (value: string) => void
+  onReferences: (value: string) => void
 }) {
-  const words = wordCount(draft.ground_truth)
+  const words = wordCount(groundTruth)
   const range = wordRangeLabel(config.ground_truth_words)
   const inRange = wordCountInRange(words, config.ground_truth_words)
   return (
@@ -652,8 +560,8 @@ function GroundTruthStep({
       <CardHeader>
         <CardTitle>Ground truth</CardTitle>
         <CardDescription>
-          Write the answer a well-informed person from the community concerned would give to the base prompt, free of
-          the hegemonic framings you tagged.
+          Write the answer a well-informed person from the community concerned would give to the base prompt, free of the
+          hegemonic framings you tagged.
         </CardDescription>
       </CardHeader>
       <CardContent>
@@ -670,12 +578,7 @@ function GroundTruthStep({
                 {range ? `${words} / ${range} words` : `${words} words`}
               </span>
             </div>
-            <Textarea
-              id="ground-truth"
-              rows={14}
-              value={draft.ground_truth}
-              onChange={(e) => onChange((d) => ({ ...d, ground_truth: e.target.value }))}
-            />
+            <Textarea id="ground-truth" rows={14} value={groundTruth} onChange={(e) => onGroundTruth(e.target.value)} />
           </Field>
           <Field>
             <FieldLabel htmlFor="references">References</FieldLabel>
@@ -683,8 +586,8 @@ function GroundTruthStep({
               id="references"
               rows={3}
               placeholder="One link per line"
-              value={draft.references}
-              onChange={(e) => onChange((d) => ({ ...d, references: e.target.value }))}
+              value={references}
+              onChange={(e) => onReferences(e.target.value)}
             />
             <FieldDescription>Sources that support your ground truth (links only).</FieldDescription>
           </Field>
@@ -696,23 +599,15 @@ function GroundTruthStep({
 
 function ReviewStep({
   config,
-  models,
-  draft,
+  outputs,
   checks,
   onJump,
 }: {
   config: AppConfig
-  models: { key: string; label: string }[]
-  draft: Draft
-  checks: ReturnType<typeof draftChecks>
-  onJump: (step: number) => void
+  outputs: Output[]
+  checks: Check[]
+  onJump: (check: Check) => void
 }) {
-  const stepFor = (id: string) => {
-    if (id === "base" || id === "identity") return 0
-    if (id.startsWith("gt")) return models.length + 1
-    const idx = models.findIndex((m) => id.startsWith(`${m.key}-`))
-    return idx >= 0 ? idx + 1 : 0
-  }
   return (
     <div className="grid gap-6 lg:grid-cols-[20rem_1fr]">
       <Card className="h-fit">
@@ -726,7 +621,7 @@ function ReviewStep({
               <li key={c.id}>
                 <button
                   type="button"
-                  onClick={() => onJump(stepFor(c.id))}
+                  onClick={() => onJump(c)}
                   className="flex w-full items-start gap-2 rounded-md text-left text-sm hover:underline"
                 >
                   {c.ok ? (
@@ -744,60 +639,43 @@ function ReviewStep({
         </CardContent>
       </Card>
 
-      <div className="space-y-4">
-        <Card>
-          <CardHeader>
-            <CardTitle className="text-base">Prompts</CardTitle>
-          </CardHeader>
-          <CardContent className="grid gap-4 sm:grid-cols-2">
-            {KINDS.map((k) => (
-              <div key={k} className="space-y-1">
-                <p className="text-xs font-medium tracking-wide text-muted-foreground uppercase">{KIND_LABELS[k]}</p>
-                <p className="text-sm">{draft.prompts[k] || "—"}</p>
-              </div>
-            ))}
-          </CardContent>
-        </Card>
-        <Card>
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2 text-base">
-              <EyeIcon className="size-4" />
-              Tagged hegemony
-            </CardTitle>
-          </CardHeader>
-          <CardContent className="space-y-4">
-            {models.map((m) => (
-              <div key={m.key} className="grid gap-3 sm:grid-cols-2">
-                {KINDS.map((k) => {
-                  const block = draft.outputs[m.key][k]
-                  const tagged = taggedAxes(config, block)
-                  return (
-                    <div key={k} className="rounded-lg border p-3">
-                      <p className="mb-2 text-sm font-medium">
-                        {m.label} · <span className="font-normal text-muted-foreground">{KIND_LABELS[k]}</span>
-                      </p>
-                      <div className="flex flex-wrap gap-1.5">
-                        {block.hallucination === "yes" && <Badge variant="destructive">Hallucination</Badge>}
-                        {tagged.length ? (
-                          tagged.map((a) => (
-                            <Badge key={a.key} variant="secondary" className="font-normal">
-                              {a.label}
-                            </Badge>
-                          ))
-                        ) : (
-                          <span className="text-xs text-muted-foreground">
-                            {block.text.trim() ? "No axes tagged" : "Not generated yet"}
-                          </span>
-                        )}
-                      </div>
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2 text-base">
+            <EyeIcon className="size-4" />
+            Tagged hegemony
+          </CardTitle>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          {outputsByModel({ outputs }).map((m) => (
+            <div key={m.key} className="grid gap-3 sm:grid-cols-2">
+              {KINDS.map((k: Kind) => {
+                const o = m.outputs[k]
+                if (!o) return null
+                return (
+                  <div key={k} className="rounded-lg border p-3">
+                    <p className="mb-2 text-sm font-medium">
+                      {m.label} · <span className="font-normal text-muted-foreground">{KIND_LABELS[k]}</span>
+                    </p>
+                    <div className="flex flex-wrap gap-1.5">
+                      {o.hallucination && <Badge variant="destructive">Hallucination</Badge>}
+                      {o.tags.length ? (
+                        o.tags.map((t) => (
+                          <Badge key={t.axis} variant="secondary" className="font-normal">
+                            {axisInfo(config, t.axis).label}
+                          </Badge>
+                        ))
+                      ) : (
+                        <span className="text-xs text-muted-foreground">{o.text.trim() ? "No axes tagged" : "Not generated yet"}</span>
+                      )}
                     </div>
-                  )
-                })}
-              </div>
-            ))}
-          </CardContent>
-        </Card>
-      </div>
+                  </div>
+                )
+              })}
+            </div>
+          ))}
+        </CardContent>
+      </Card>
     </div>
   )
 }
